@@ -21,7 +21,7 @@ export default class SheetSide extends View {
     this.part = options?.part ?? "spaces";
     const persist = !checking();
     if (this.part === "spaces") {
-      this.spaces = new SpaceList(cx, persist);
+      this.spaces = new SpaceList(cx, persist, options?.nestedTabs === true);
       this.scroll = ScrollHandle.new();
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
@@ -52,13 +52,11 @@ export default class SheetSide extends View {
     if (narrow) {
       // The bottom expand button stays clear of the native title bar at any zoom.
       const rail = h_flex().size_full().justify_center();
-      return hasLights && window()?.titlebar === "none" ? rail : rail.pt(11).items_center().child(toggle);
+      return hasLights && window()?.titlebar === "none" ? rail : rail.items_center().child(toggle);
     }
 
-    // The window buttons take this row's left side, so the search field sits under them.
-    // pt(11): the row's middle meets the tab labels' (46 - 35/2), one line across the top.
-    // names: no "Search or run" field, on any platform: the toggle alone, at the right.
-    return h_flex().size_full().pt(11).pr(8).items_center().justify_end().child(toggle);
+    if (hasLights) return h_flex().size_full().pr(8).items_center().justify_end().child(toggle);
+    return h_flex().size_full().pl(10).pr(8).gap(4).items_center().child(this.search(t, mac, width)).child(toggle);
   }
 
   // "Agents 12": the window has no status row to count them. Grouped by space, no

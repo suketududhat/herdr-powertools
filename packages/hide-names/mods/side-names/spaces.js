@@ -3,9 +3,22 @@
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
 // switch, right-click for its menu, drag to reorder.
 
-import { div, svg } from "gpui-kit";
+import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import * as alias from "./alias.js";
+
+const cleanTabTitle = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+
+function tabLabel(tab, lead) {
+  const prog = lead?.program?.name;
+  const baseName = tab.named ? tab.name : prog ?? "Terminal";
+  if (!lead?.program?.agent) return baseName;
+  const live = cleanTabTitle(lead.title);
+  const path = /^[~/]|^[A-Za-z]:\\/.test((lead.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = live && live !== lead.terminal && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== lead.program.key;
+  return (tab.name === prog || !tab.named) && telling ? live : baseName;
+}
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -104,8 +117,9 @@ export async function coreMachines() {
 }
 
 export class SpaceList {
-  constructor(cx, persist) {
+  constructor(cx, persist, nestedTabs = false) {
     this.persist = persist;
+    this.nestedTabs = nestedTabs;
     this.git = {}; // location key -> { name, branch, ahead, behind, repo, linked }, null: not a repo
     this.checked = {}; // location key -> when it was last looked at
     this.unsure = new Set(); // locations git couldn't answer for (a machine away)
@@ -410,10 +424,11 @@ export class SpaceList {
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed, sp, ms, colors) {
     const rows = this.ordered(sp, ms);
+    const allPanes = this.nestedTabs && !collapsed ? panes() : [];
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
     const draw = r => {
       const fill = markFill(t, colors[r.w.id]);
-      return collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, sp);
+      return collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, sp, allPanes);
     };
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
@@ -523,11 +538,61 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp) {
+  tabRow(w, tab, t, allPanes) {
+    const activeTab = w.active && tab.active;
+    const lead = allPanes.find(p => p.tab === tab.id && p.program?.agent) ?? allPanes.find(p => p.tab === tab.id);
+    const program = lead?.program;
+    const hidden = shared("names.hidden") === true;
+    const rawName = tabLabel(tab, lead);
+    const name = hidden ? alias.label(rawName, program?.name) : rawName;
+    const ink = activeTab ? t.foreground : t.muted;
+    const stop = (_e, cx) => cx.stop_propagation();
+    return h_flex()
+      .id(`sidebar-tab-${tab.id}`)
+      .h(26)
+      .px(7)
+      .gap(6)
+      .flex_none()
+      .items_center()
+      .rounded(6)
+      .text_size(12)
+      .cursor_pointer()
+      .when(activeTab, el => el.bg(t.selected).font_medium())
+      .when(!activeTab, el => el.hover(s => s.bg(t.hover).text_color(t.foreground)))
+      .text_color(ink)
+      .tooltip(name)
+      .on_mouse_down("left", (e, cx) => {
+        cx.stop_propagation();
+        if (e.click_count === 2) {
+          run("tab.rename", { id: tab.id });
+          return;
+        }
+        if (!w.active) run("space.select", { id: w.id });
+        run("tab.select", { id: tab.id });
+      })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: tab.id, space: w.id } } });
+      })
+      .when(Boolean(program?.icon), el => el.child(div().flex_none().opacity(activeTab ? 1 : 0.65)
+        .child(program.tint ? svg(program.icon).size(13).text_color(ink) : image(program.icon).size(13))))
+      .child(div().flex_1().min_w(0).truncate().child(name))
+      .when(Boolean(tab.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(11).flex_none().text_color(t.accent)))
+      .when(tab.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
+      .when(tab.status === "blocked" || tab.status === "done", el => el.child(div().size(6).rounded(3).flex_none().bg(t[tab.status])))
+      .when(activeTab, el => el.child(div().id(`sidebar-tab-close-${tab.id}`).flex_none().text_color(t.dim).hover(s => s.text_color(t.foreground))
+        .accessibility_label("Close tab").tooltip("Close tab")
+        .on_mouse_down("left", stop)
+        .on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: tab.id }); })
+        .child(svg("mods/pane/close.svg").size(11))));
+  }
+
+  row({ w, i, g, tree }, t, fill, fromIndex, sp, allPanes = []) {
     const on = w.active;
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
-    return v_flex()
+    const stop = (_e, cx) => cx.stop_propagation();
+    const spaceRow = v_flex()
       .relative()
       .id(`space-${w.id}`)
       .px(8)
@@ -535,8 +600,8 @@ export class SpaceList {
       .flex_none()
       .justify_center()
       .rounded(7)
-      .when(on, (el) => el.bg(t.selected))
-      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(on && !this.nestedTabs, (el) => el.bg(t.selected))
+      .when(!on || this.nestedTabs, (el) => el.hover((s) => s.bg(t.hover)))
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
@@ -576,9 +641,35 @@ export class SpaceList {
           .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
           .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
             .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().when(on && this.nestedTabs, el => el.font_medium()).text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
+          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .when(this.nestedTabs, el => el.child(h_flex().id(`space-new-tab-${w.id}`).size(20).flex_none().items_center().justify_center().rounded(5)
+            .text_color(t.dim).hover(s => s.bg(t.selected).text_color(t.foreground)).cursor_pointer()
+            .accessibility_label("New tab").tooltip("New tab")
+            .on_mouse_down("left", stop)
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              if (!w.active) run("space.select", { id: w.id });
+              openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 });
+            })
+            .child(svg("mods/workspace-chrome/plus.svg").size(12)))),
       );
+    if (!this.nestedTabs) return spaceRow;
+    const tabs = w.tabs ?? [];
+    return v_flex()
+      .id(`space-group-${w.id}`)
+      .flex_none()
+      .child(spaceRow)
+      .when(tabs.length > 0, el => el.child(
+        v_flex()
+          .ml(tree ? 28 : 15)
+          .pl(8)
+          .mb(3)
+          .gap(1)
+          .border_l(1)
+          .border_color(t.border)
+          .children(tabs.map(tab => this.tabRow(w, tab, t, allPanes))),
+      ));
   }
 
   compact({ w }, t, fill) {

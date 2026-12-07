@@ -2,9 +2,9 @@
 // Changes marked "names:" include tab aliases, the Power Tools toolbar controls and the tab drag's feedback.
 
 import { View, div, svg, image } from "gpui-kit";
-import { Button, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
+import { Button, h_flex, v_flex, Scrollbar, ScrollHandle } from "gpui-base";
 // names: appHome, readTextFile, focused, nextCommand and notify serve the Editor button and the key commands.
-import { appHome, readTextFile, focused, nextCommand, notify, spaces, panes, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
+import { appHome, readTextFile, focused, nextCommand, notify, props, spaces, panes, checking, run, openOverlay, theme, window, shared, setShared, layout, settings } from "herdr";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, railWidth, sidebarMode, sidebarWidthKey, resizeSidebar, rememberWidth, toggleSidebar, hideSidebar, showSidebar } from "./sidebar.js";
 // names: made-up tab names while shared `names.hidden` is on.
 import * as alias from "./alias.js";
@@ -335,11 +335,13 @@ export default class Tabs extends View {
     const tabRoom = rowWidth - left - right - restore - captionWidth - 28;
     // Keep room for the active tab before giving any of it to the panels.
     // names: the widths are Power Tools' buttons (see TOOL_WIDTH), not only Files and Changes.
+    const hideTabs = props()?.hideTabs === true;
     const gap = editor ? EDITOR_GAP : 0;
     const panelWidths = tools.reduce((sum, tool) => sum + TOOL_WIDTH[tool], gap);
     const iconWidths = tools.length * TOOL_ICON_WIDTH + gap;
-    const panelLabels = tabRoom >= 110 + panelWidths;
-    const panelIcons = panelLabels || tabRoom >= 110 + iconWidths;
+    const minTabReserve = hideTabs ? 0 : 110;
+    const panelLabels = tabRoom >= minTabReserve + panelWidths;
+    const panelIcons = panelLabels || tabRoom >= minTabReserve + iconWidths;
     const tabWidth = tabRoom - (panelLabels ? panelWidths : panelIcons ? iconWidths : 0);
     const narrowTab = tabWidth < 145;
 
@@ -408,6 +410,23 @@ export default class Tabs extends View {
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
     };
     this.syncPanel(space, panel, body, enabled, cx);
+    if (props()?.rail === true) {
+      const railButton = (id, label, icon, on, click) => h_flex().id(id).size(28).flex_none().items_center().justify_center().rounded(7)
+        .accessibility_label(label).tooltip(label).cursor_pointer()
+        .when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
+        .hover(s => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)
+        .on_click(click).child(svg(icon).size(15));
+      const railPanel = (id, label, icon) => {
+        const on = panel && !panel.hidden && body?.active === id;
+        return railButton(`panel-${id}`, label, icon, on, (_e, cx) => this.togglePanel(id, cx));
+      };
+      return v_flex().id("tool-rail").size_full().py(8).gap(4).items_center()
+        .when(editor, el => el.child(railButton("toggle-editor", "Editor", "mods/workspace-chrome/square-pen.svg", editorOpen,
+          () => this.editorAction(selected, "toggle-editor"))))
+        .when(enabled.includes("files"), el => el.child(railPanel("files", "Files", "mods/files/file.svg")))
+        .when(search, el => el.child(railPanel("search", "Search", "mods/workspace-chrome/search.svg")))
+        .when(enabled.includes("changes"), el => el.child(railPanel("changes", git ? "Git" : "Changes", "mods/changes/changes.svg")));
+    }
     // names: Editor toggles a pane, while Files, Search and Git switch the side panel through togglePanel().
     const toolButton = (id, label, icon, on, click, tip) => h_flex().id(id).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
       .accessibility_label(label).when(Boolean(tip) || !panelLabels, el => el.tooltip(tip ?? label))
@@ -452,20 +471,21 @@ export default class Tabs extends View {
         this.still(cx);
       }))
       .on_scroll_wheel(e => this.wheel(e))
-      .when(Boolean(sidebar?.hidden), el => el.child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+      .when(Boolean(sidebar?.hidden), el => el.child(h_flex().when(hideTabs, r => r.h_full()).when(!hideTabs, r => r.h(TAB_HEIGHT).self_end()).flex_none().items_center()
         .child(Button.new("restore-sidebar").size(28).flex_none().flex().items_center().justify_center().rounded(6)
           .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).focus(s => s.bg(t.selected))
           .accessibility_label("Show sidebar").tooltip("Show sidebar").on_mouse_down("left", stop)
           .on_click(toggleSidebar).child(svg("mods/workspace-chrome/sidebar.svg").size(15)))))
-      .child(div().relative().flex_initial().min_w(0).h_full()
-        .child(h_flex().id("tab-scroll").h_full().items_end().overflow_x_scroll().track_scroll(this.scroll)
-          .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
-          .children(shown.map(item)))
-        .when(shown.length > 0, el => el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9))))
-      .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
-        .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 }))))
+      .when(!hideTabs, el => el
+        .child(div().relative().flex_initial().min_w(0).h_full()
+          .child(h_flex().id("tab-scroll").h_full().items_end().overflow_x_scroll().track_scroll(this.scroll)
+            .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
+            .children(shown.map(item)))
+          .when(shown.length > 0, el => el.child(Scrollbar.horizontal("tab-scroll").viewport_from_layout().absolute().top(6).left(0).right(0).h(9))))
+        .child(div().h(TAB_HEIGHT).self_end().flex_none().flex().items_center()
+          .child(button("tab-new", svg("mods/workspace-chrome/plus.svg").size(15), "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))))
       .child(div().flex_1())
-      .child(h_flex().h(TAB_HEIGHT).self_end().flex_none().items_center()
+      .child(h_flex().when(hideTabs, r => r.h_full()).when(!hideTabs, r => r.h(TAB_HEIGHT).self_end()).flex_none().items_center()
         // names: Editor, then Files, Search and Git (Changes when the slot holds Herdr's own panel).
         .when(panelIcons && editor, el => el.child(toolButton("toggle-editor", "Editor", "mods/workspace-chrome/square-pen.svg", editorOpen,
           () => this.editorAction(selected, "toggle-editor"), editorOpen ? "Close this tab’s file editor" : "Open this tab’s file editor").mr(EDITOR_GAP)))
