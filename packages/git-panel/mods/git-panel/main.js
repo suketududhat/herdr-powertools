@@ -28,6 +28,7 @@ import * as git from "./git.js";
 import * as write from "./write.js";
 import * as checkout from "./checkout.js";
 import { layout as lanes, TOP, MID } from "./lanes.js";
+import { buildTree, collectFiles } from "./tree.js";
 
 const MOD = "git-panel";
 // The diff pane and the editor: what they read in shared state.
@@ -269,6 +270,7 @@ export default class GitPanel extends View {
     this.commits = []; this.rows = []; this.width = 1; this.index = new Map(); this.pills = new Map();
     this.limit = PAGE; this.more = false; this.paged = null; this.stamp = null;
     this.sel = null; this.details = new Map(); this.empty = null; this.offer = null; this.wanted = null;
+    this.closedDirs = new Set();
     this.job = null;
     this.error = null; this.note = null; this.busy = null; this.stale = true; this.last = 0;
     this.turn = (this.turn ?? 0) + 1;
@@ -1239,20 +1241,65 @@ export default class GitPanel extends View {
       .child(Scrollbar.vertical("git-refs").absolute().inset_0());
   }
 
-  // One file of a list in the detail: its mark, its name, its folder, and how much changed.
+  toggleDir(key) {
+    if (this.closedDirs.has(key)) this.closedDirs.delete(key);
+    else this.closedDirs.add(key);
+  }
+
+  dirRow(t, id, node, depth, closed, o) {
+    const hot = this.hot === id;
+    return h_flex().id(id).h(25).flex_none().pl(8 + depth * 14).pr(8).gap(5).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+      .tooltip(node.path)
+      .on_click((_e, cx) => { o.toggle(); cx.notify(); })
+      .on_hover((hovered, cx) => { if (hovered) this.hot = id; else if (this.hot === id) this.hot = null; cx.notify(); })
+      .child(svg(CHROME(closed ? "chevron-right" : "chevron-down")).size(11).flex_none().text_color(t.dim))
+      .child(svg(CHROME("folder")).size(12).flex_none().text_color(t.dim))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(node.name))
+      .when(hot && Boolean(o.act), (e) => e.child(this.button(t, `${id}-act`, o.act.icon, o.act.tip, o.act.run)))
+      .when(!(hot && o.act) && closed, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(String(node.count))))
+      .when(!(hot && o.act) && closed && node.add > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${node.add}`)))
+      .when(!(hot && o.act) && closed && node.del > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${node.del}`)));
+  }
+
+  // One file of a tree in the detail: its mark, its name, and how much changed.
   // `o.act` is a button shown while the pointer is on the row.
   file(t, id, f, o) {
-    const hot = this.hot === id, dir = parent(f.path);
-    return h_flex().id(id).h(25).flex_none().px(8).gap(7).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+    const hot = this.hot === id, depth = o.depth ?? 0;
+    return h_flex().id(id).h(25).flex_none().pl(8 + depth * 14).pr(8).gap(7).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
+      .tooltip(f.path)
       .on_click((_e, cx) => { o.click(); cx.notify(); })
       .on_mouse_down("right", () => o.menu?.())
       .on_hover((hovered, cx) => { if (hovered) this.hot = id; else if (this.hot === id) this.hot = null; cx.notify(); })
       .child(div().w(10).flex_none().text_size(11).text_color(markColor(t, f.mark)).child(f.mark))
-      .child(div().flex_none().max_w(190).truncate().child(base(f.path)))
-      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(dir))
+      .child(div().flex_1().min_w(0).truncate().child(base(f.path)))
       .when(hot && Boolean(o.act), (e) => e.child(this.button(t, `${id}-act`, o.act.icon, o.act.tip, o.act.run)))
       .when(!(hot && o.act) && f.add > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${f.add}`)))
       .when(!(hot && o.act) && f.del > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${f.del}`)));
+  }
+
+  treeRows(t, scope, files, o) {
+    const out = [];
+    const walk = (nodes, depth) => {
+      for (const node of nodes) {
+        if (node.kind === "dir") {
+          const key = `${scope}:${node.path}`;
+          const closed = this.closedDirs.has(key);
+          out.push(this.dirRow(t, `git-d-${scope}-${node.path}`, node, depth, closed, {
+            toggle: () => this.toggleDir(key),
+            act: o.dirAct ? o.dirAct(node) : null,
+          }));
+          if (!closed) {
+            walk(node.dirs, depth + 1);
+            walk(node.files, depth + 1);
+          }
+        } else {
+          const f = node.file;
+          out.push(this.file(t, `git-f-${scope}-${f.path}`, f, { ...o.fileOpts(f), depth }));
+        }
+      }
+    };
+    walk(buildTree(files.slice(0, FILES)), 0);
+    return out;
   }
 
   heading(t, label, after) {
@@ -1273,13 +1320,22 @@ export default class GitPanel extends View {
     const who = this.writing?.who ?? write.writer(this.writer);
     const chooseWriter = () => this.menu({ kind: "writer", writers: write.WRITERS.map(w => ({ id: w.id, label: w.label })), writer: this.writer });
     const rows = [];
-    const list = (group, files) => files.slice(0, FILES).map((f, i) => this.file(t, `git-w-${group}-${i}`, { ...f, ...(this.stats[group][f.path] ?? {}) }, {
-      click: () => this.show(f.path, group),
-      menu: () => this.menu({ kind: "file", path: f.path, mark: f.mark, staged: group === "staged", work: true, both: st.staged.some((x) => x.path === f.path) && st.unstaged.some((x) => x.path === f.path) }),
-      act: f.mark === "!" ? null : group === "staged"
-        ? { icon: CHROME("minus"), tip: "Unstage", run: (cx) => this.ask({ op: "unstage", paths: [f.path], expect: here }, cx) }
-        : { icon: CHROME("plus"), tip: "Stage", run: (cx) => this.ask({ op: "stage", paths: [f.path], expect: here }, cx) },
-    }));
+    const list = (group, files) => this.treeRows(t, `w-${group}`, files.slice(0, FILES).map((f) => ({ ...f, ...(this.stats[group][f.path] ?? {}) })), {
+      dirAct: (node) => {
+        const paths = collectFiles(node).filter((f) => f.mark !== "!").map((f) => f.path);
+        if (!paths.length) return null;
+        return group === "staged"
+          ? { icon: CHROME("minus"), tip: "Unstage folder", run: (cx) => this.ask({ op: "unstage", paths, expect: here }, cx) }
+          : { icon: CHROME("plus"), tip: "Stage folder", run: (cx) => this.ask({ op: "stage", paths, expect: here }, cx) };
+      },
+      fileOpts: (f) => ({
+        click: () => this.show(f.path, group),
+        menu: () => this.menu({ kind: "file", path: f.path, mark: f.mark, staged: group === "staged", work: true, both: st.staged.some((x) => x.path === f.path) && st.unstaged.some((x) => x.path === f.path) }),
+        act: f.mark === "!" ? null : group === "staged"
+          ? { icon: CHROME("minus"), tip: "Unstage", run: (cx) => this.ask({ op: "unstage", paths: [f.path], expect: here }, cx) }
+          : { icon: CHROME("plus"), tip: "Stage", run: (cx) => this.ask({ op: "stage", paths: [f.path], expect: here }, cx) },
+      }),
+    });
     const more = (files) => (files.length > FILES ? [div().px(8).h(22).text_size(11).text_color(t.dim).child(`and ${files.length - FILES} more`)] : []);
     if (st.staged.length) {
       rows.push(this.heading(t, `Staged · ${st.staged.length}`, [this.button(t, "git-unstage-all", CHROME("minus"), "Unstage all", (cx) => this.ask({ op: "unstage", expect: here }, cx))]));
@@ -1331,10 +1387,12 @@ export default class GitPanel extends View {
   changed(t, sha, top) {
     const d = this.details.get(sha);
     const files = d?.files ?? [];
-    const rows = files.slice(0, FILES).map((f, i) => this.file(t, `git-c-${i}`, f, {
-      click: () => this.show(f.path, f.untracked ? "untracked" : null),
-      menu: () => this.menu({ kind: "file", path: f.path, mark: f.mark, staged: false, work: false }),
-    }));
+    const rows = this.treeRows(t, `c-${sha}`, files, {
+      fileOpts: (f) => ({
+        click: () => this.show(f.path, f.untracked ? "untracked" : null),
+        menu: () => this.menu({ kind: "file", path: f.path, mark: f.mark, staged: false, work: false }),
+      }),
+    });
     if (files.length > FILES) rows.push(div().px(8).h(22).text_size(11).text_color(t.dim).child(`and ${files.length - FILES} more`));
     const add = files.reduce((n, f) => n + (f.add || 0), 0), del = files.reduce((n, f) => n + (f.del || 0), 0);
     return div().size_full().relative()
