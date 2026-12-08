@@ -5,7 +5,7 @@
 
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { spaces, machines, panes, run, openOverlay, closeOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
 import * as alias from "./alias.js";
 
 const cleanTabTitle = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -134,6 +134,12 @@ export class SpaceList {
     this.born = {};
     this.pressed = null;
     this.over = null;
+    this.hoverTab = null;
+    this.hoverSpace = null;
+    this.hoverNewTab = null;
+    this.newTabAt = null;
+    this.newTabOverlayId = null;
+    this.newTabHoverToken = 0;
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
     this.machinesLoaded = false;
@@ -546,6 +552,7 @@ export class SpaceList {
     const rawName = tabLabel(tab, lead);
     const name = hidden ? alias.label(rawName, program?.name) : rawName;
     const ink = activeTab ? t.foreground : t.muted;
+    const hot = this.hoverTab === tab.id;
     const stop = (_e, cx) => cx.stop_propagation();
     return h_flex()
       .id(`sidebar-tab-${tab.id}`)
@@ -561,6 +568,11 @@ export class SpaceList {
       .when(!activeTab, el => el.hover(s => s.bg(t.hover).text_color(t.foreground)))
       .text_color(ink)
       .tooltip(name)
+      .on_hover((hovered, cx) => {
+        if (hovered) this.hoverTab = tab.id;
+        else if (this.hoverTab === tab.id) this.hoverTab = null;
+        cx.notify();
+      })
       .on_mouse_down("left", (e, cx) => {
         cx.stop_propagation();
         if (e.click_count === 2) {
@@ -580,7 +592,7 @@ export class SpaceList {
       .when(Boolean(tab.zoomed), el => el.child(svg("mods/pane/unzoom.svg").size(11).flex_none().text_color(t.accent)))
       .when(tab.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
       .when(tab.status === "blocked" || tab.status === "done", el => el.child(div().size(6).rounded(3).flex_none().bg(t[tab.status])))
-      .when(activeTab, el => el.child(div().id(`sidebar-tab-close-${tab.id}`).flex_none().text_color(t.dim).hover(s => s.text_color(t.foreground))
+      .when(hot, el => el.child(div().id(`sidebar-tab-close-${tab.id}`).flex_none().text_color(t.dim).hover(s => s.text_color(t.foreground))
         .accessibility_label("Close tab").tooltip("Close tab")
         .on_mouse_down("left", stop)
         .on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: tab.id }); })
@@ -589,6 +601,7 @@ export class SpaceList {
 
   row({ w, i, g, tree }, t, fill, fromIndex, sp, allPanes = []) {
     const on = w.active;
+    const hot = this.hoverSpace === w.id;
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
     const stop = (_e, cx) => cx.stop_propagation();
@@ -602,6 +615,11 @@ export class SpaceList {
       .rounded(7)
       .when(on && !this.nestedTabs, (el) => el.bg(t.selected))
       .when(!on || this.nestedTabs, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_hover((hovered, cx) => {
+        if (hovered) this.hoverSpace = w.id;
+        else if (this.hoverSpace === w.id) this.hoverSpace = null;
+        cx.notify();
+      })
       .when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
         div().absolute().left(0).right(0).h(2).bg(t.accent)
@@ -612,7 +630,8 @@ export class SpaceList {
         this.pressed = w.id;
         this.over = w.id;
       })
-      .on_mouse_move((_e, cx) => {
+      .on_mouse_move((e, cx) => {
+        if (e?.position) this.newTabAt = { x: Math.round(e.position.x + 2), y: Math.round(e.position.y + 6) };
         if (this.pressed === null) return;
         const source = sp.find(s => s.id === this.pressed);
         const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
@@ -643,14 +662,53 @@ export class SpaceList {
             .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().when(on && this.nestedTabs, el => el.font_medium()).text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
-          .when(this.nestedTabs, el => el.child(h_flex().id(`space-new-tab-${w.id}`).size(20).flex_none().items_center().justify_center().rounded(5)
+          .when(this.nestedTabs && hot, el => el.child(h_flex().id(`space-new-tab-${w.id}`).size(20).flex_none().items_center().justify_center().rounded(5)
             .text_color(t.dim).hover(s => s.bg(t.selected).text_color(t.foreground)).cursor_pointer()
-            .accessibility_label("New tab").tooltip("New tab")
+            .accessibility_label("New Copilot tab")
+            .on_mouse_move((e) => {
+              if (e?.position) this.newTabAt = { x: Math.round(e.position.x + 2), y: Math.round(e.position.y + 6) };
+            })
+            .on_hover((hovered, cx) => {
+              const token = ++this.newTabHoverToken;
+              const prev = shared("side-names.new-tab-hover") ?? {};
+              setShared("side-names.new-tab-hover", { ...prev, btn: hovered });
+              if (!hovered) {
+                if (this.hoverNewTab === w.id) this.hoverNewTab = null;
+                const id = this.newTabOverlayId;
+                if (id) {
+                  cx.spawn(async cx => {
+                    await cx.sleep(200);
+                    const st = shared("side-names.new-tab-hover") ?? {};
+                    if (!st.btn && !st.menu && this.newTabOverlayId === id) {
+                      this.newTabOverlayId = null;
+                      closeOverlay(id);
+                    }
+                  });
+                }
+                return;
+              }
+              this.hoverNewTab = w.id;
+              cx.spawn(async cx => {
+                await cx.sleep(350);
+                if (this.newTabHoverToken !== token || this.hoverNewTab !== w.id) return;
+                if (this.newTabOverlayId) closeOverlay(this.newTabOverlayId);
+                setShared("side-names.new-tab-hover", { btn: true, menu: false });
+                this.newTabOverlayId = openOverlay({ mod: "side-names", kind: "popup", width: 240, height: 340, at: this.newTabAt ?? "pointer", props: { menu: "new-tab", space: w.id, hover: true } });
+              });
+            })
             .on_mouse_down("left", stop)
+            .on_mouse_down("right", (e, cx) => {
+              cx.stop_propagation();
+              this.newTabHoverToken++;
+              this.newTabOverlayId = null;
+              const at = e?.position ? { x: Math.round(e.position.x + 2), y: Math.round(e.position.y + 6) } : (this.newTabAt ?? "pointer");
+              openOverlay({ mod: "side-names", kind: "popup", width: 240, height: 340, at, props: { menu: "new-tab", space: w.id } });
+            })
             .on_click((_e, cx) => {
               cx.stop_propagation();
-              if (!w.active) run("space.select", { id: w.id });
-              openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 });
+              this.newTabHoverToken++;
+              if (this.newTabOverlayId) { closeOverlay(this.newTabOverlayId); this.newTabOverlayId = null; }
+              run("tab.new", { space: w.id, argv: ["copilot"] });
             })
             .child(svg("mods/workspace-chrome/plus.svg").size(12)))),
       );

@@ -1,6 +1,6 @@
-import { div, svg } from "gpui-kit";
+import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { closeOverlay, exec, keys, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
+import { closeOverlay, exec, keys, knownAgents, machines, openOverlay, panes, props, run, setShared, shared, spaces, window } from "herdr";
 import { coreMachines, DEFAULT_COLOR, PALETTE, markFill, place } from "./spaces.js";
 // names: a made-up machine name while shared `names.hidden` is on.
 import * as alias from "./alias.js";
@@ -63,6 +63,21 @@ export class SidebarMenu {
     this.colors = false;
     this.focus = cx.focus_handle();
     this.focus.focus();
+    if (options.menu === "new-tab") {
+      this.scroll = ScrollHandle.new();
+      const space = spaces().find(s => s.id === options.space);
+      const machine = space?.machine;
+      const where = machine ?? "";
+      this.agents = shared("new-menu.agents")?.[where] ?? [];
+      cx.spawn(async cx => {
+        try {
+          this.agents = await knownAgents({ on: machine });
+          setShared("new-menu.agents", { ...shared("new-menu.agents"), [where]: this.agents });
+        } catch {}
+        cx.notify();
+      });
+      return;
+    }
     if (options.menu !== "space") {
       this.scroll = ScrollHandle.new();
       cx.spawn(async cx => {
@@ -134,6 +149,44 @@ export class SidebarMenu {
     ];
   }
 
+  newTabItems(t) {
+    const id = this.options.space;
+    const space = spaces().find(s => s.id === id);
+    const folder = space ? place(space, panes()) : undefined;
+    const close = () => closeOverlay(props().overlay);
+    const installed = (this.agents ?? []).filter(a => a.installed);
+    const termHint = formatShortcut(keys().find(b => b.section === "global" && b.action === "tab.new")?.keys, window()?.platform === "macos");
+    const worktree = (label, action) => ({
+      label,
+      icon: "git-branch",
+      action: () => {
+        close();
+        openOverlay({ mod: "worktree", kind: "dialog",
+          ...(action === "open" ? { width: 560, height: 480 } : { width: 460, height: 280 }),
+          props: { space: id, folder, action } });
+      },
+    });
+    return [
+      {
+        label: "Terminal",
+        glyph: svg("icons/shell.svg").size(14).flex_none(),
+        hint: termHint,
+        action: () => { close(); run("tab.new", { space: id }); },
+      },
+      ...installed.map((a, i) => ({
+        label: a.name,
+        glyph: a.tint ? svg(a.icon).size(14).flex_none().text_color(t.foreground) : image(a.icon).size(14).flex_none(),
+        hint: i < 9 ? String(i + 1) : "",
+        separated: i === 0,
+        action: () => { close(); run("tab.new", { space: id, argv: a.run }); },
+      })),
+      ...(space ? [
+        { ...worktree("New worktree…", "new"), separated: true },
+        worktree("Open worktree…", "open"),
+      ] : []),
+    ];
+  }
+
   chooseColor(token) {
     const id = this.options.space;
     if (spaces().some(s => s.id === id)) setShared("space.colors", { ...(shared("space.colors") ?? {}), [id]: token });
@@ -141,9 +194,23 @@ export class SidebarMenu {
   }
 
   render(t) {
-    const menu = this.options.menu === "space" ? this.spaceItems() : this.machines();
+    const menu = this.options.menu === "space" ? this.spaceItems()
+      : this.options.menu === "new-tab" ? this.newTabItems(t)
+      : this.machines();
     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;
     return v_flex().id("sheet-side-menu").track_focus(this.focus).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
+      .when(Boolean(this.options.hover), el => el.on_hover((hovered, cx) => {
+        const prev = shared("side-names.new-tab-hover") ?? {};
+        setShared("side-names.new-tab-hover", { ...prev, menu: hovered });
+        if (!hovered) {
+          const overlayId = props().overlay;
+          cx.spawn(async cx => {
+            await cx.sleep(200);
+            const st = shared("side-names.new-tab-hover") ?? {};
+            if (!st.btn && !st.menu) closeOverlay(overlayId);
+          });
+        }
+      }))
       .when(Boolean(this.scroll) && menu.length > 9, el => el.h(300).overflow_y_scrollbar().mode("hover").track_scroll(this.scroll))
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
@@ -173,7 +240,7 @@ export class SidebarMenu {
             item.action();
             cx.notify();
           })
-          .child(icon(item.icon, 14).text_color(t.muted))
+          .child(item.glyph ?? icon(item.icon, 14).text_color(t.muted))
           .child(div().flex_1().truncate().child(item.label))
           .when(Boolean(item.hint), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(item.hint)))
           .when(item.checked, el => el.child(icon("check", 14)))

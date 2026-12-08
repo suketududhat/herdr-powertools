@@ -6,7 +6,7 @@
 
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, openOverlay, props, run, shared, spaces, theme, updates, window } from "herdr";
+import { agents, checking, keys, layout, openOverlay, pickFolder, props, run, shared, spaces, theme, updates, window } from "herdr";
 // names: a made-up machine name while shared `names.hidden` is on.
 import * as alias from "./alias.js";
 import { AgentList, groupedBySpace } from "./agents.js";
@@ -105,6 +105,16 @@ export default class SheetSide extends View {
     cx.notify();
   }
 
+  newSpace(cx) {
+    cx.spawn(async () => {
+      try {
+        const folder = await pickFolder({ prompt: "Choose folder for new space" });
+        if (!folder) return;
+        run("space.new", { folder, argv: ["copilot"] });
+      } catch {}
+    });
+  }
+
   spaceList(t, narrow, mac, width) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
     const allSpaces = spaces();
@@ -123,7 +133,7 @@ export default class SheetSide extends View {
       .when(searchRow, el => el.child(h_flex().flex_none().px(8).child(this.search(t, mac, width))))
       .child(this.heading(t, narrow ? "" : "Spaces").mt(1).mx(narrow ? 0 : 8)
         .when(narrow, el => el.justify_center().px(0))
-        .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new"))))
+        .child(this.button(t, "sheet-new-space", "plus", "New space", (_e, cx) => this.newSpace(cx))))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .on_size_change((_size, cx) => {
