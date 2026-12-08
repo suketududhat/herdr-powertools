@@ -125,6 +125,11 @@ function ago(ms, now) {
   return `on ${dayWord(ms, now)} ${clock(ms)}`;
 }
 const commas = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+const fmtQuota = (n) => {
+  const tenths = Math.round(n * 10);
+  const whole = Math.floor(tenths / 10), frac = tenths % 10;
+  return frac ? `${commas(whole)}.${frac}` : commas(whole);
+};
 // "$4,818"; under a dollar "<$1"; "≈" when `est`, the estimated part, is 5% of it or more.
 function money(v, est) {
   if (!v) return "$0";
@@ -140,7 +145,9 @@ function share(f) {
 }
 const PLANS = { prolite: "Pro Lite", pro: "Pro", plus: "Plus", team: "Team", business: "Business", enterprise: "Enterprise", edu: "Edu", free: "Free" };
 const plan = (p) => (p ? PLANS[p] ?? p[0].toUpperCase() + p.slice(1) : null);
-const AGENTS = { claude: "Claude", codex: "Codex" };
+const AGENTS = { claude: "Claude", codex: "Codex", copilot: "Copilot" };
+const AGENT_LIST = ["claude", "codex", "copilot"];
+const periodWord = (agent) => (agent === "copilot" ? "month" : "week");
 // About how wide a text is, px, in the UI font at `size`.
 const textW = (s, size) => s.length * size * 0.56;
 // A color with its alpha multiplied: "#rrggbb" or "#rrggbbaa".
@@ -160,8 +167,10 @@ function niceStep(most) {
 // The level a week ended at: under 85 spare, 85 to 99 tight, 100 dry.
 const endLevel = (pct) => (pct >= 100 ? "out" : pct >= 85 ? "tight" : "ok");
 const pulse = { from: 0.35, to: 1, period: 1600 };
-// A Herdr agent that is Codex: its program's key, or the app it reports.
+// A Herdr agent's kind: its program's key, or the app it reports.
 const isCodex = (a) => a.program?.key === "codex" || /codex/i.test(a.app ?? "");
+const isCopilot = (a) => a.program?.key === "copilot" || /copilot/i.test(a.app ?? "");
+const sameAgent = (a, agent) => (agent === "codex" ? isCodex(a) : agent === "copilot" ? isCopilot(a) : !isCodex(a) && !isCopilot(a));
 
 // A rectangle w by h, its right corners cut by `cut` (a hatch that reaches the track's end).
 function rect(w, h, cut) {
@@ -271,7 +280,7 @@ export default class Usage extends View {
         // Not bound: a range, the names or a limit chosen from a shell, for a look at them.
         else if (RANGES.some((r) => r.id === c)) this.range = c;
         else if (c === "names") this.flipNames();
-        else if (c === "claude" || c === "codex") this.focus = c;
+        else if (AGENT_LIST.includes(c)) this.focus = c;
         cx.notify();
       }
     });
@@ -373,13 +382,14 @@ export default class Usage extends View {
       const now = Date.now();
       const data = prepare(docs, now);
       await cx.sleep(0);
-      // One view per agent with a weekly limit; the colors are claimed by the limit most in
+      // One view per agent with a quota limit; the colors are claimed by the limit most in
       // danger first, then by the others' top projects: those that ate a point or more of it
       // (a limit at 1% would otherwise take colors from the range's biggest projects).
       const weeks = { claude: weekView(data, now, "claude") };
       if (data.codex) weeks.codex = weekView(data, now, "codex");
+      if (data.copilot) weeks.copilot = weekView(data, now, "copilot");
       await cx.sleep(0);
-      const order = byDanger(Object.values(weeks).map((w) => ({ w, block: w.none ? null : limitBlock(w.pct, w.end, WEEK_MS, now) })));
+      const order = byDanger(Object.values(weeks).map((w) => ({ w, block: w.none ? null : limitBlock(w.pct, w.end, w.windowMs ?? WEEK_MS, now) })));
       const claims = [];
       for (const { w } of order) {
         const tops = w.none ? w.top : w.pts.filter(([, v]) => v >= 1).slice(0, TOP).map(([k]) => k);
@@ -401,9 +411,11 @@ export default class Usage extends View {
       // opened, in ms. Only read by people.
       const took = { run: tRun - t0, parse: tParse - tRun, reduce: tReduce - tParse, rows: data.rows.length, render: this.drawMost };
       const lx = data.codex;
+      const lp = data.copilot;
       const snap = {
         v: SNAPSHOT_V, at: now, tz: data.tz, collectDevcontainers: withDevcontainers, weeks, claims,
         codex: lx ? { at: lx.at, plan: lx.plan ?? null, primary: lx.primary ?? null, secondary: lx.secondary ?? null } : null,
+        copilot: lp ? { at: lp.at, used: lp.used ?? null, entitlement: lp.entitlement ?? null, unit: lp.unit ?? "credits", plan: lp.plan ?? null, unlimited: Boolean(lp.unlimited) } : null,
         ranges, year, projects, machines: status,
         blocked: data.blocked, docker: data.docker, hasTop: data.top.length > 0, recent: burn, took, folds: this.folds,
       };
@@ -635,15 +647,24 @@ export default class Usage extends View {
     const now = s?.at ?? Date.now();
     const weeks = s?.weeks ?? {};
     const lx = s?.codex;
+    const lp = s?.copilot;
     const verdicts = [];
     const rulers = [];
-    for (const agent of ["claude", "codex"]) {
+    for (const agent of AGENT_LIST) {
       const w = weeks[agent];
       if (!w || w.none) continue;
-      const b = limitBlock(w.pct, w.end, WEEK_MS, now);
+      const winMs = w.windowMs ?? WEEK_MS;
+      const b = limitBlock(w.pct, w.end, winMs, now);
       if (!b) continue;
-      verdicts.push({ agent, level: b.level, ...verdict(AGENTS[agent], b, w.burst, now) });
-      rulers.push({ id: `${agent}-week`, agent, week: true, name: `${AGENTS[agent]} week`, plan: agent === "codex" ? plan(lx?.plan) : null, block: b, view: w });
+      const period = periodWord(agent);
+      verdicts.push({ agent, level: b.level, ...verdict(AGENTS[agent], b, w.burst, now, period) });
+      let subtitle = null;
+      if (agent === "codex") subtitle = plan(lx?.plan);
+      else if (agent === "copilot" && lp) {
+        if (lp.unlimited) subtitle = "unlimited";
+        else if (lp.entitlement > 0 && lp.used != null) subtitle = `${fmtQuota(lp.used)} / ${commas(lp.entitlement)} ${lp.unit ?? "credits"}`;
+      }
+      rulers.push({ id: `${agent}-${period}`, agent, week: true, period, name: `${AGENTS[agent]} ${period}`, plan: subtitle, block: b, view: w });
     }
     // The shorter windows, when there is a reading of one.
     const fh = weeks.claude?.fiveHour;
@@ -869,11 +890,21 @@ export default class Usage extends View {
     if (r.week) {
       const at = (ms) => evenAt(start, end, ms) / 100 * W;
       const today = localMidnight(now);
+      const long = end - start > WEEK_MS;
+      let lastX = -Infinity;
       for (let d = localMidnight(start); d < end; d = nextLocalMidnight(d)) {
         const a = Math.max(d, start), e = Math.min(nextLocalMidnight(d), end);
-        if (d > start) el.child(div().absolute().left(at(d)).top(0).w(1).h(4).bg(t.border));
-        if (at(e) - at(a) < 26) continue;
-        el.child(div().absolute().left(at(a) + 4).top(1).text_size(LABEL - 1).text_color(d === today ? t.foreground : t.dim).child(short(d + 12 * HOUR_MS)));
+        const xa = at(a);
+        if (long) {
+          if (xa - lastX < 52 && d !== today) continue;
+          if (d > start) el.child(div().absolute().left(at(d)).top(0).w(1).h(4).bg(t.border));
+          el.child(div().absolute().left(xa + 4).top(1).text_size(LABEL - 1).text_color(d === today ? t.foreground : t.dim).whitespace_nowrap().child(date(d + 12 * HOUR_MS)));
+          lastX = xa;
+        } else {
+          if (d > start) el.child(div().absolute().left(at(d)).top(0).w(1).h(4).bg(t.border));
+          if (at(e) - xa < 26) continue;
+          el.child(div().absolute().left(xa + 4).top(1).text_size(LABEL - 1).text_color(d === today ? t.foreground : t.dim).child(short(d + 12 * HOUR_MS)));
+        }
       }
     } else {
       // A short window: by the clock, a tick each hour.
@@ -970,13 +1001,13 @@ export default class Usage extends View {
     };
   }
 
-  // The weekly limits with a reading, Claude first.
+  // The quota limits with a reading, Claude first.
   weekly() {
     const w = this.snap?.weeks ?? {};
-    return ["claude", "codex"].filter((a) => w[a] && !w[a].none);
+    return AGENT_LIST.filter((a) => w[a] && !w[a].none);
   }
 
-  // The switch of the weekly limits, when the charts take turns (narrow).
+  // The switch of the quota limits, when the charts take turns (narrow).
   switcher(t) {
     const el = h_flex().gap(16).items_center().text_size(BODY);
     const f = this.focused();
@@ -987,7 +1018,7 @@ export default class Usage extends View {
         .when(!on, (d) => d.hover((st) => st.text_color(t.foreground)))
         .on_click((_e, cx) => { this.focus = agent; cx.notify(); })
         .child(agentIcon(agent, 14))
-        .child(div().child(`${AGENTS[agent]} week`)));
+        .child(div().child(`${AGENTS[agent]} ${periodWord(agent)}`)));
     }
     return el;
   }
@@ -1020,7 +1051,7 @@ export default class Usage extends View {
   column(t, agent, lay, tabs, last) {
     const title = h_flex().flex_none().h(CHART_TITLE).mb(6).gap(8).items_center()
       .child(tabs ? this.switcher(t) : h_flex().gap(7).items_center().text_size(BODY).font_semibold()
-        .child(agentIcon(agent, 14)).child(div().child(`${AGENTS[agent]} week`)))
+        .child(agentIcon(agent, 14)).child(div().child(`${AGENTS[agent]} ${periodWord(agent)}`)))
       .child(div().flex_1());
     if (last) title.child(div().text_size(LABEL).text_color(t.dim).whitespace_nowrap().child("shaded: 00–08, not counted"));
     return v_flex().flex_1().min_w(0)
@@ -1069,14 +1100,27 @@ export default class Usage extends View {
     const axis = (v, text) => box.child(div().absolute().left(0).top(y(v) - 8).w(AXIS_W - 8).whitespace_nowrap().text_right().text_size(LABEL).text_color(t.dim).font_family(MONO).child(text));
     axis(100, "100%");
     axis(50, "50%");
-    for (let d = nextLocalMidnight(w.start); d <= w.end; d = nextLocalMidnight(d)) {
-      box.child(div().absolute().left(x(d)).top(y1).w(1).h(5).bg(t.border));
-    }
-    // The day names.
-    for (let d = localMidnight(w.start); d < w.end; d = nextLocalMidnight(d)) {
-      const a = Math.max(d, w.start);
-      if (x(Math.min(nextLocalMidnight(d), w.end)) - x(a) < 28) continue;
-      box.child(div().absolute().left(x(a) + 4).top(y1 + 4).text_size(LABEL).text_color(t.dim).child(short(d + 12 * HOUR_MS)));
+    const long = w.end - w.start > WEEK_MS;
+    if (long) {
+      let lastX = -Infinity;
+      for (let d = localMidnight(w.start); d < w.end; d = nextLocalMidnight(d)) {
+        const a = Math.max(d, w.start);
+        const xa = x(a);
+        if (xa - lastX < 54) continue;
+        if (d > w.start) box.child(div().absolute().left(x(d)).top(y1).w(1).h(5).bg(t.border));
+        box.child(div().absolute().left(xa + 4).top(y1 + 4).text_size(LABEL).text_color(t.dim).whitespace_nowrap().child(date(d + 12 * HOUR_MS)));
+        lastX = xa;
+      }
+    } else {
+      for (let d = nextLocalMidnight(w.start); d <= w.end; d = nextLocalMidnight(d)) {
+        box.child(div().absolute().left(x(d)).top(y1).w(1).h(5).bg(t.border));
+      }
+      // The day names.
+      for (let d = localMidnight(w.start); d < w.end; d = nextLocalMidnight(d)) {
+        const a = Math.max(d, w.start);
+        if (x(Math.min(nextLocalMidnight(d), w.end)) - x(a) < 28) continue;
+        box.child(div().absolute().left(x(a) + 4).top(y1 + 4).text_size(LABEL).text_color(t.dim).child(short(d + 12 * HOUR_MS)));
+      }
     }
     // Used so far, by project, then its edge; the even pace; the projection and a burst. Quieter
     // than the rulers.
@@ -1127,12 +1171,12 @@ export default class Usage extends View {
       .text_size(LABEL).text_color(t.muted).whitespace_nowrap().child("even pace"));
     rects.push([lx, ly, x1, ly + evenH]);
     // Now: a hairline, and the dot at the reading, which pulses while a Herdr agent of this
-    // chart's kind works (a Codex agent on Codex's chart only). Who works where is Burning now's.
+    // chart's kind works. Who works where is Burning now's.
     box.child(div().absolute().left(x(now)).top(y0).w(1).h(y1 - y0).bg(fade(t.foreground, 0.22)));
-    const busy = agents().some((a) => a.status === "working" && (w.agent === "codex") === isCodex(a));
+    const busy = agents().some((a) => a.status === "working" && sameAgent(a, w.agent));
     box.child(div().absolute().left(x(now) - 3.5).top(y(usedNow) - 3.5).size(7).rounded(3.5).bg(t.foreground)
       .when(busy, (d) => d.loop("opacity", pulse)));
-    // The pointer's hour: a hairline, and the reading at the top of the chart.
+    // The pointer's slot: a hairline, and the reading at the top of the chart.
     if (this.hoverAgent === agent && this.hoverAt !== null && this.hoverAt >= w.start && this.hoverAt <= w.end) {
       const r = this.readingAt(w, this.hoverAt);
       const hx = x(this.hoverAt);
@@ -1146,11 +1190,12 @@ export default class Usage extends View {
       const tag = div().absolute().top(ty).px(6).py(2).rounded(4).bg(t.popover).border(1).border_color(t.border).text_size(LABEL).whitespace_nowrap().child(text);
       box.child(left ? tag.right(size.width - hx + 6) : tag.left(hx + 6));
     }
+    const snapMs = w.slotMs ?? HOUR_MS;
     box.on_mouse_move((e, cx) => {
       const lx = (e.local_position?.x ?? 0) / this.zoom();
       const t1 = w.start + (lx - x0) / (x1 - x0) * (w.end - w.start);
-      // Snapped to the hour, so the view is drawn again only when the hour changes.
-      const hour = t1 < w.start || t1 > w.end ? null : Math.min(w.end, Math.max(w.start, w.start + Math.round((t1 - w.start) / HOUR_MS) * HOUR_MS));
+      // Snapped to the chart's slot, so the view is drawn again only when the slot changes.
+      const hour = t1 < w.start || t1 > w.end ? null : Math.min(w.end, Math.max(w.start, w.start + Math.round((t1 - w.start) / snapMs) * snapMs));
       if (hour !== this.hoverAt || this.hoverAgent !== agent) { this.hoverAt = hour; this.hoverAgent = agent; cx.notify(); }
     }).on_hover((on, cx) => { if (!on && this.hoverAgent === agent && this.hoverAt !== null) { this.hoverAt = null; this.hoverAgent = null; cx.notify(); } });
     return box;
@@ -1167,7 +1212,8 @@ export default class Usage extends View {
     const even = lerp(w.even, at);
     if (at <= w.now) {
       const last = w.tops[w.tops.length - 1];
-      const i = Math.min(w.times.length - 1, Math.max(0, Math.round((at - w.start) / HOUR_MS)));
+      const step = w.slotMs ?? HOUR_MS;
+      const i = Math.min(w.times.length - 1, Math.max(0, Math.round((at - w.start) / step)));
       return { used: true, v: last[i], even };
     }
     if (w.projection?.length > 1 && at <= w.projection[w.projection.length - 1][0]) return { used: false, v: lerp(w.projection, at), even };
@@ -1212,7 +1258,7 @@ export default class Usage extends View {
     if (!b.rows.length) return el.child(div().h(ROW_H).flex().items_center().text_size(BODY).text_color(t.dim).child("Nothing in the last hour."));
     const at = this.working();
     b.rows.forEach((x, i) => {
-      const list = (at.get(x.p) ?? []).filter((a) => isCodex(a) === (agent === "codex"));
+      const list = (at.get(x.p) ?? []).filter((a) => sameAgent(a, agent));
       const quiet = Date.now() - x.last > QUIET_MS;
       const ph = this.perHour(agent, x);
       const row = h_flex().id(`usage-burn-${agent}-${i}`).flex_none().h(ROW_H).px(6).mx(-6).gap(8).items_center().rounded(4).text_size(BODY)
@@ -1426,7 +1472,7 @@ export default class Usage extends View {
         const day = d === today ? "today" : d === yesterday ? "yesterday" : now - s.last < 6 * 86_400_000 ? short(s.last) : date(s.last);
         const bits = [this.name(s.p), day];
         if (s.sub > 0.5) bits.push("mostly subagents");
-        const title = s.title ? (this.hidden() ? alias.title(s.title) : s.title) : s.agent === "codex" ? "Codex session" : "Untitled session";
+        const title = s.title ? (this.hidden() ? alias.title(s.title) : s.title) : s.agent === "codex" ? "Codex session" : s.agent === "copilot" ? "Copilot session" : "Untitled session";
         el.child(v_flex().flex_none().h(SESSION_H).when(i > 0, (d) => d.mt(SESSION_GAP))
           .child(h_flex().gap(8).items_center().text_size(BODY).line_height(1.3)
             .child(div().flex_1().min_w(0).truncate().child(title))
@@ -1538,7 +1584,8 @@ export default class Usage extends View {
     if (!rv) return el;
     // The models scroll inside what is left (three columns); every share is of all the range's tokens.
     const list = three ? v_flex().id("usage-models").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.modelsScroll).pb(6) : v_flex().flex_none();
-    const top = Math.max(rv.claude[0]?.share ?? 0, rv.codex[0]?.share ?? 0) || 1;
+    const copilotModels = rv.copilot ?? [];
+    const top = Math.max(rv.claude[0]?.share ?? 0, rv.codex[0]?.share ?? 0, copilotModels[0]?.share ?? 0) || 1;
     const group = (agent, g, ms) => {
       if (!ms.length) return;
       list.child(this.groupHead(t, agent, AGENTS[agent], agent, [
@@ -1563,9 +1610,15 @@ export default class Usage extends View {
           .child(`${small.length} more, ${sum < 0.01 ? "<1%" : share(sum)}`));
       }
     };
-    group("claude", rv.cgroup, rv.claude);
-    if (rv.claude.length && rv.codex.length) list.child(div().h(4).flex_none());
-    group("codex", rv.xgroup, rv.codex);
+    const modelGroups = [
+      ["claude", rv.cgroup, rv.claude],
+      ["codex", rv.xgroup, rv.codex],
+      ["copilot", rv.pgroup, copilotModels],
+    ].filter(([, , ms]) => ms.length);
+    modelGroups.forEach(([agent, g, ms], i) => {
+      if (i > 0) list.child(div().h(4).flex_none());
+      group(agent, g, ms);
+    });
     el.child(three ? this.contain("usage-models-wheel", list, this.modelsScroll) : list);
     if (three) el.child(this.machines(t, rv, true));
     return el;
@@ -1677,9 +1730,9 @@ export default class Usage extends View {
     });
   }
 
-  // The weekly limits with earlier weeks: [agent, weeks].
+  // The quota limits with earlier periods: [agent, weeks].
   earlierGroups() {
-    return ["claude", "codex"].map((a) => [a, this.snap?.weeks?.[a]?.earlier ?? []]).filter(([, e]) => e.length);
+    return AGENT_LIST.map((a) => [a, this.snap?.weeks?.[a]?.earlier ?? []]).filter(([, e]) => e.length);
   }
 
   // The year, across the whole width: the calendar (its cells as big as the width allows, within

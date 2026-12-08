@@ -138,7 +138,7 @@ export class SidebarMenu {
       closeOverlay(props().overlay);
       openOverlay({ mod: "worktree", kind: "dialog",
         ...(action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }),
-        props: { space: id, action } });
+        props: { space: id, action, ...(action === "new" ? { argv: ["copilot"] } : {}) } });
     } });
     return [
       command("Rename", "square-pen", "space.rename"),
@@ -163,7 +163,7 @@ export class SidebarMenu {
         close();
         openOverlay({ mod: "worktree", kind: "dialog",
           ...(action === "open" ? { width: 560, height: 480 } : { width: 460, height: 280 }),
-          props: { space: id, folder, action } });
+          props: { space: id, folder, action, ...(action === "new" ? { argv: ["copilot"] } : {}) } });
       },
     });
     return [

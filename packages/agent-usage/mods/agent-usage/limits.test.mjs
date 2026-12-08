@@ -167,3 +167,18 @@ test('the widget builds a Codex burst from accepted replies and forgets earlier 
   const cut = L.sampledCodexWeek(week, now, [live], { at: now - H / 2, resets });
   assert.equal(burn(cut, cut.at, now), null);
 });
+
+test('Copilot monthly quota: widget row, verdict period, and distant reset date formatting', () => {
+  const monthMs = 31 * 24 * H;
+  const monthEnd = now + 24 * 24 * H;
+  const copilot = { at: now, week: { pct: 5, resets: monthEnd, windowMs: monthMs } };
+  const rows = L.widgetRows(null, null, now, copilot);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].agent, 'copilot');
+  assert.equal(rows[0].period, 'month');
+  assert.equal(rows[0].pct, 5);
+  assert.match(rows[0].words, /^heading for \d+%$/);
+  const b = L.limitBlock(100, monthEnd, monthMs, now);
+  assert.match(L.verdict('Copilot', b, null, now, 'month').one, /month is dry/);
+  assert.match(L.shortWhen(monthEnd, now), /^\d+ [A-Z][a-z]{2} \d{2}:\d{2}$/);
+});

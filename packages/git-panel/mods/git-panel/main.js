@@ -58,6 +58,8 @@ const TICK = 1500, HERE_EVERY = 15000, THERE_EVERY = 8000;
 // there is asked about again after a while: a remote may have been added.
 const HUB_EVERY = 60000, HUB_RUNNING = 15000, HUB_AGAIN = 600000;
 const NOTE_FOR = 5000;
+// In-memory snapshots of recently visited repositories, for instant space/tab switching.
+const SNAPSHOTS = 16;
 // How deep repositories are looked for under the pane's folder, and how long what was found is
 // believed. The depth is that of the `.git` inside one, so 6 finds a repository five folders
 // down. A WordPress theme is four down (wordpress/wp-content/themes/<name>): at 4 a project
@@ -177,6 +179,7 @@ export default class GitPanel extends View {
     const split = Number(localStorage.getItem("split"));
     this.split = split > 0 && split < 1 ? split : null;
     this.surveys = new Map();
+    this.snapshots = new Map();
     this.bad = new Set();
     this.drafts = new Map();
     this.writers = new Map();
@@ -262,6 +265,33 @@ export default class GitPanel extends View {
     this.setDraft(this.draftKey, text);
   }
 
+  // Saves the current repository's in-memory state so switching back to this context
+  // shows the previous graph/details immediately while revalidating in the background.
+  saveSnapshot() {
+    if (!this.context || !this.root || this.bad?.has(this.root)) return;
+    this.snapshots ??= new Map();
+    this.snapshots.delete(this.context);
+    this.snapshots.set(this.context, {
+      root: this.root, on: this.on, common: this.common, state: this.state,
+      status: this.status, stats: this.stats,
+      heads: this.heads, remotes: this.remotes, tags: this.tags, stashes: this.stashes, remoteNames: this.remoteNames,
+      commits: this.commits, rows: this.rows, width: this.width, index: this.index, pills: this.pills,
+      limit: this.limit, more: this.more, paged: this.paged, stamp: this.stamp,
+      sel: this.sel, details: this.details, empty: this.empty, closedDirs: this.closedDirs,
+      hub: this.hub, hubAt: this.hubAt, hubRoot: this.hubRoot,
+    });
+    if (this.snapshots.size > SNAPSHOTS) this.snapshots.delete(this.snapshots.keys().next().value);
+  }
+
+  restoreSnapshot(context) {
+    const snap = this.snapshots?.get(context);
+    if (!snap) return false;
+    this.snapshots.delete(context);
+    this.snapshots.set(context, snap);
+    Object.assign(this, snap);
+    return true;
+  }
+
   // Nothing is known about the repository shown: another one is, or none.
   reset() {
     this.context = null; this.root = null; this.on = null; this.common = null; this.state = null;
@@ -337,18 +367,24 @@ export default class GitPanel extends View {
   }
 
   refresh(cx) {
-    if (this.loading) { this.again = true; return; }
     const { cwd, on } = this.where(), context = this.key();
-    if (context !== this.context) {
+    const switched = context !== this.context;
+    if (this.loading && !switched) { this.again = true; return; }
+    if (switched) {
+      this.saveSnapshot();
       this.reset();
       this.context = context;
-      this.showDraft(null);
+      if (this.restoreSnapshot(context)) this.showDraft(JSON.stringify([this.on ?? null, this.root]));
+      else this.showDraft(null);
+      cx.notify();
     }
     if (!cwd) { this.error = "No folder"; return; }
+    const run = (this.readSeq = (this.readSeq ?? 0) + 1);
     this.loading = true; this.stale = false; this.last = Date.now();
     cx.spawn(async (cx) => {
       try { await this.read(cwd, on, context); }
       catch (e) { if (this.key() === context) this.error = String(e?.message ?? e); }
+      if (this.readSeq !== run) return;
       this.loading = false; this.cost = Date.now() - this.last;
       if (this.again) { this.again = false; this.stale = true; }
       cx.notify();
@@ -361,6 +397,7 @@ export default class GitPanel extends View {
     const at = await ops.probe(chosen ?? cwd, on);
     if (this.key() !== context) return;
     if (!at) {
+      this.snapshots?.delete(context);
       // The repository chosen is gone: back to the folder's own. Or the folder is in none:
       // the first one under it is shown, and the others are in the header's list.
       const under = chosen ? [] : (await ops.below(cwd, on, DEPTH)).filter((d) => !this.bad.has(d));
@@ -614,6 +651,7 @@ export default class GitPanel extends View {
       return;
     }
     if (r.op === "pick-branch") { await this.pickBranch(r, cx); return; }
+    if (r.op === "refresh") { this.stale = true; this.refresh(cx); return; }
     if (r.op === "repo") { this.choose(r.to); this.refresh(cx); return; }
     if (r.op === "open-checkout") { await this.openCheckout(r, cx); return; }
     if (r.op === "writer") { this.writer = write.writer(r.id).id; this.remember("writer", this.writer); return; }
@@ -659,7 +697,7 @@ export default class GitPanel extends View {
     const tracks = new Map(local.filter((h) => h.upstream).map((h) => [h.upstream, h]));
     const remote = this.remotes.map((h) => {
       const tracking = tracks.get(h.name);
-      return { ...h, ref: "refs/remotes/" + h.name, remote: true, checkedOut: Boolean(tracking?.checkedOut && !tracking.current), ahead: tracking?.ahead, behind: tracking?.behind };
+      return { ...h, ref: "refs/remotes/" + h.name, remote: true, remoteName: h.remote, checkedOut: Boolean(tracking?.checkedOut && !tracking.current), ahead: tracking?.ahead, behind: tracking?.behind };
     });
     const recent = (a, b) => Number(Boolean(b.current)) - Number(Boolean(a.current)) || b.time - a.time || a.name.localeCompare(b.name);
     const refs = [...local.sort(recent), ...remote.sort(recent)];

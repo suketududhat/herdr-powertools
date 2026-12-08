@@ -1107,7 +1107,7 @@ function earlierCodexWeeks(weeks, current) {
 }
 
 // evals: (the folders host sessions started in) → readEvals()'s answer, or null for none.
-function finish(col, sources, home, now, evals = null) {
+function finish(col, sources, home, now, evals = null, copilotEvents = null) {
   const today = localParts(now).d;
   const hourlyFrom = dayShift(today, -(HOURLY_DAYS - 1));
   const wt = herdrWorktrees(home);
@@ -1194,6 +1194,9 @@ function finish(col, sources, home, now, evals = null) {
     const cwd = st.meta && typeof st.meta.cwd === 'string' && st.meta.cwd ? st.meta.cwd : null;
     st.raw = cwd || '/';
     if (cwd && st.src.where === 'host') raws.push({ path: cwd, where: st.src.where });
+  }
+  for (const ev of copilotEvents || []) {
+    if (typeof ev.cwd === 'string' && ev.cwd) raws.push({ path: ev.cwd, where: 'host' });
   }
 
   const mapProject = projectMapper(raws, wt);
@@ -1375,6 +1378,47 @@ function finish(col, sources, home, now, evals = null) {
     for (const [k, v] of [...x.models].sort((a, b) => (a[0] < b[0] ? -1 : 1))) if (v > most) { most = v; model = k; }
     const { models, subTok, ...rest } = x;
     tops.push({ ...rest, model, cost: x.cost === null ? null : round6(x.cost), est: true, sub: x.tok > 0 ? Math.round((subTok / x.tok) * 1e4) / 1e4 : 0 });
+  }
+
+  // --- GitHub Copilot: usage events from ~/.copilot/session-store.db
+  if (Array.isArray(copilotEvents) && copilotEvents.length) {
+    const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : 0);
+    const ptops = new Map();
+    for (const ev of copilotEvents) {
+      const ts = copilotTimestamp(ev.created_at);
+      if (!Number.isFinite(ts)) continue;
+      const raw = typeof ev.cwd === 'string' && ev.cwd ? ev.cwd : home;
+      const project = mapProject(raw);
+      const base = from({ agent: 'copilot', where: 'host', box: null, project }, raw);
+      const sid = `copilot:${ev.session_id}`;
+      const sub = Boolean(ev.parent_tool_call_id || ev.agent_id);
+      const input = Math.max(0, num(ev.input_tokens));
+      const cr = Math.max(0, num(ev.cache_read_tokens));
+      const cached = Math.min(input, cr);
+      const m = {
+        ts, model: typeof ev.model === 'string' && ev.model ? ev.model : 'unknown', sub,
+        in: input - cached, out: Math.max(0, num(ev.output_tokens)), cr: cached, cw: Math.max(0, num(ev.cache_write_tokens)),
+      };
+      add(base, m, null, sid);
+      let p = ptops.get(sid);
+      if (!p) {
+        const title = typeof ev.summary === 'string' && ev.summary.trim() ? ev.summary.trim() : null;
+        p = { agent: 'copilot', sessionId: String(ev.session_id), project, where: 'host', box: null, title,
+          first: Infinity, last: -Infinity, n: 0, tok: 0, subTok: 0, cost: null, models: new Map() };
+        ptops.set(sid, p);
+      }
+      const tok = tokSum(m);
+      p.n++; p.tok += tok; if (sub) p.subTok += tok;
+      p.models.set(m.model, (p.models.get(m.model) || 0) + tok);
+      if (ts < p.first) p.first = ts;
+      if (ts > p.last) p.last = ts;
+    }
+    for (const p of [...ptops.keys()].sort().map((k) => ptops.get(k))) {
+      let model = null, most = -1;
+      for (const [k, v] of [...p.models].sort((a, b) => (a[0] < b[0] ? -1 : 1))) if (v > most) { most = v; model = k; }
+      const { models, subTok, ...rest } = p;
+      tops.push({ ...rest, model, sub: p.tok > 0 ? Math.round((subTok / p.tok) * 1e4) / 1e4 : 0 });
+    }
   }
 
   // --- Plugin evals: a run is a session of its project, at its end, marked where 'eval'. With its
@@ -1621,7 +1665,162 @@ function claudeWeek(l, limits) {
   return { key, changed };
 }
 
-const limitsState = (l) => ({ v: STATE_V, claudeWeeks: l.claudeWeeks ?? {}, claudeChecks: l.claudeChecks ?? {}, codexWeeks: l.codexWeeks ?? {} });
+const limitsState = (l) => ({
+  v: STATE_V,
+  claudeWeeks: l.claudeWeeks ?? {},
+  claudeChecks: l.claudeChecks ?? {},
+  codexWeeks: l.codexWeeks ?? {},
+  ...(l.copilotWeeks && Object.keys(l.copilotWeeks).length ? { copilotWeeks: l.copilotWeeks } : {}),
+});
+
+// ---------------------------------------------------------------- GitHub Copilot
+
+function copilotTimestamp(s) {
+  if (typeof s === 'number') return Number.isFinite(s) ? s : NaN;
+  if (typeof s !== 'string' || !s) return NaN;
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(s) ? s.replace(' ', 'T') + (s.endsWith('Z') ? '' : 'Z') : s;
+  return Date.parse(iso);
+}
+
+// A Copilot monthly quota resets on the 1st of the next month (UTC); its window starts one calendar month earlier.
+function copilotWindowStart(resetsMs) {
+  const d = new Date(resetsMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, d.getUTCDate(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds());
+}
+
+async function readCopilotDb(home) {
+  const dbPath = path.join(home, '.copilot', 'session-store.db');
+  if (!exists(dbPath)) return null;
+  let DatabaseSync;
+  try { ({ DatabaseSync } = await import('node:sqlite')); } catch { return null; }
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db.prepare(`
+      SELECT e.session_id, e.model, e.input_tokens, e.output_tokens,
+             e.cache_read_tokens, e.cache_write_tokens, e.request_multiplier,
+             e.agent_id, e.parent_tool_call_id, e.created_at, s.cwd, s.summary
+      FROM assistant_usage_events e
+      LEFT JOIN sessions s ON s.id = e.session_id
+    `).all();
+    return rows;
+  } catch (e) {
+    process.stderr.write(`collect: copilot db not read: ${e.message}\n`);
+    return null;
+  } finally {
+    try { db?.close(); } catch {}
+  }
+}
+
+const COPILOT_QUOTA_NEEDLE = Buffer.from('"quotaSnapshots":');
+const COPILOT_FAST_TAIL = 512 * 1024;
+const COPILOT_QUOTA_DAYS = 45;
+
+function parseCopilotQuotaLine(line) {
+  if (!line.includes('"quotaSnapshots":')) return null;
+  let o;
+  try { o = JSON.parse(line); } catch { return null; }
+  const q = o?.data?.quotaSnapshots?.premium_interactions;
+  if (!q || typeof q !== 'object' || q.isUnlimitedEntitlement) return null;
+  const ts = copilotTimestamp(o.timestamp);
+  const resets = copilotTimestamp(q.resetDate);
+  if (!Number.isFinite(ts) || !Number.isFinite(resets)) return null;
+  const ent = typeof q.entitlementRequests === 'number' && q.entitlementRequests > 0 ? q.entitlementRequests : null;
+  const used = typeof q.usedRequests === 'number' && Number.isFinite(q.usedRequests) ? q.usedRequests : null;
+  let pct = null;
+  if (ent !== null && used !== null) pct = (used / ent) * 100;
+  else if (typeof q.remainingPercentage === 'number' && Number.isFinite(q.remainingPercentage)) pct = 100 - q.remainingPercentage;
+  if (pct === null || !Number.isFinite(pct)) return null;
+  return { ts, pct: Math.max(0, Math.round(pct * 100) / 100), resets, used, entitlement: ent };
+}
+
+function readCopilotApiQuota(now) {
+  let r;
+  try {
+    r = spawnSync('gh', ['api', '/copilot_internal/user'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+  } catch { return null; }
+  if (!r || r.status !== 0 || !r.stdout) return null;
+  let doc;
+  try { doc = JSON.parse(r.stdout); } catch { return null; }
+  const q = doc?.quota_snapshots?.premium_interactions;
+  if (!q || typeof q !== 'object' || q.unlimited) return null;
+  const resets = copilotTimestamp(doc.quota_reset_date_utc);
+  if (!Number.isFinite(resets)) return null;
+  const ts = copilotTimestamp(q.timestamp_utc);
+  const at = Number.isFinite(ts) ? ts : now;
+  const ent = typeof q.entitlement === 'number' && q.entitlement > 0 ? q.entitlement : null;
+  let used = null;
+  if (ent !== null && typeof q.quota_remaining === 'number' && Number.isFinite(q.quota_remaining)) {
+    used = Math.round(Math.max(0, ent - q.quota_remaining) * 10) / 10;
+  } else if (typeof q.credits_used === 'number' && Number.isFinite(q.credits_used)) {
+    used = q.credits_used;
+  }
+  let pct = null;
+  if (ent !== null && used !== null) pct = (used / ent) * 100;
+  else if (typeof q.percent_remaining === 'number' && Number.isFinite(q.percent_remaining)) pct = 100 - q.percent_remaining;
+  if (pct === null || !Number.isFinite(pct)) return null;
+  return {
+    ts: at,
+    pct: Math.max(0, Math.round(pct * 100) / 100),
+    resets,
+    used,
+    entitlement: ent,
+    unit: q.token_based_billing ? 'credits' : 'req',
+    plan: typeof doc.copilot_plan === 'string' && doc.copilot_plan ? doc.copilot_plan : null,
+  };
+}
+
+function readCopilotQuota(home, now, fast = false) {
+  const readings = [];
+  const dir = path.join(home, '.copilot', 'session-state');
+  let ents = [];
+  try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch {}
+  const files = [];
+  const cutoff = now - COPILOT_QUOTA_DAYS * 86400000;
+  for (const e of ents) {
+    if (!e.isDirectory()) continue;
+    const f = path.join(dir, e.name, 'events.jsonl');
+    let st;
+    try { st = fs.statSync(f); } catch { continue; }
+    if (!st.isFile() || st.size === 0) continue;
+    if (!fast && st.mtimeMs < cutoff) continue;
+    files.push({ f, mtime: st.mtimeMs, size: st.size });
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+  const list = fast ? files.slice(0, 30) : files;
+  for (const { f } of list) {
+    scanFile(f, [COPILOT_QUOTA_NEEDLE], (line) => {
+      const r = parseCopilotQuotaLine(line);
+      if (r) readings.push(r);
+    });
+  }
+  const live = readCopilotApiQuota(now);
+  if (live) readings.push(live);
+  if (!readings.length) return null;
+  readings.sort((a, b) => a.ts - b.ts || a.pct - b.pct);
+  const windows = [];
+  for (const r of readings) {
+    let win = windows.find((w) => Math.abs(w.resets - r.resets) <= CODEX_JITTER_MS);
+    if (!win) { win = { resets: r.resets, points: [] }; windows.push(win); }
+    win.points.push([r.ts, r.pct]);
+  }
+  for (const win of windows) Object.assign(win, codexTrail(win.points, now));
+  const newest = live || readings[readings.length - 1];
+  const cur = windows.find((w) => Math.abs(w.resets - newest.resets) <= CODEX_JITTER_MS);
+  if (cur) cur.current = true;
+  const start = copilotWindowStart(newest.resets);
+  const windowMs = Math.max(86400000, newest.resets - start);
+  const limits = {
+    at: newest.ts,
+    used: newest.used,
+    entitlement: newest.entitlement,
+    unit: newest.unit ?? 'req',
+    plan: newest.plan ?? null,
+    week: cur ? { pct: cur.pct, resets: newest.resets, start, windowMs, trail: cur.trail, restarts: cur.restarts, samples: cur.samples } : null,
+    weeks: [],
+  };
+  return { limits, windows };
+}
 
 function sleep(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 
@@ -1706,7 +1905,7 @@ function remapHistory(h, res) {
 const bigger = (a, b) => a.n > b.n || (a.n === b.n && a.in + a.out + a.cr + a.cw > b.in + b.out + b.cr + b.cw);
 
 // Merges settled days into history and returns rows and sessions to show.
-function history(stateDir, res, limits, codex, now) {
+function history(stateDir, res, limits, codex, now, copilot = null, copilotWindows = null) {
   const settled = dayShift(res.today, -SETTLED_DAYS);
   const daily = new Map();
   for (const r of res.rows) {
@@ -1768,8 +1967,25 @@ function history(stateDir, res, limits, codex, now) {
       key = r.key;
       if (r.changed) lchanged = true;
     }
+    const pweeks = l.copilotWeeks && typeof l.copilotWeeks === 'object' ? l.copilotWeeks : {};
+    let pkey = null, pnow = null;
+    for (const win of copilotWindows || []) {
+      const k = Object.keys(pweeks).find((x) => Math.abs(Number(x) - win.resets) <= CODEX_JITTER_MS) ?? String(win.resets);
+      const old = pairs(pweeks[k]);
+      const merged = win.current ? codexTrail([...old, ...win.points], now)
+        : codexTrail([...old, ...win.trail]);
+      if (JSON.stringify(merged.trail) !== JSON.stringify(pweeks[k])) { pweeks[k] = merged.trail; lchanged = true; }
+      if (win.current) { pkey = k; pnow = merged; }
+    }
+    const pkeys = Object.keys(pweeks).sort((a, b) => Number(a) - Number(b));
+    while (pkeys.length > TRAIL_WEEKS) { delete pweeks[pkeys.shift()]; lchanged = true; }
+    if (copilot) {
+      if (copilot.week && pnow) Object.assign(copilot.week, pnow);
+      copilot.weeks = earlierWeeks(pweeks, pkey);
+    }
     l.codexWeeks = xweeks;
-    if (lchanged || ((key !== null || xkey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
+    l.copilotWeeks = pweeks;
+    if (lchanged || ((key !== null || xkey !== null || pkey !== null) && !exists(lfile))) writeAtomic(lfile, limitsState(l));
   });
   return { rows: rowsOut, sessions: sessOut };
 }
@@ -1794,24 +2010,44 @@ async function main(argv) {
   const stateDir = opt.state === null ? null : opt.state ? path.resolve(opt.state) : path.join(home, '.local', 'state', 'herdr-usage');
 
   // The sidebar widget's poll: Claude's reading by the same rule as a collection's, from the
-  // statusline's file and limits.json alone.
+  // statusline's file and limits.json alone, plus Copilot's latest quota snapshot.
   if (opt.limits) {
     const limits = claudeLimits(home);
-    if (limits && stateDir) {
+    const cq = readCopilotQuota(home, now, true);
+    const copilot = cq ? cq.limits : null;
+    if ((limits || copilot) && stateDir) {
       try {
         fs.mkdirSync(stateDir, { recursive: true });
         withLock(stateDir, () => {
           const lfile = path.join(stateDir, 'limits.json');
           const l = readState(lfile, () => ({ v: STATE_V, claudeWeeks: {}, codexWeeks: {} }));
-          const { key, changed } = claudeWeek(l, limits);
-          if (changed || (key !== null && !exists(lfile))) writeAtomic(lfile, limitsState(l));
+          let changed = false, anyKey = false;
+          if (limits) {
+            const r = claudeWeek(l, limits);
+            if (r.changed) changed = true;
+            if (r.key !== null) anyKey = true;
+          }
+          if (copilot && cq?.windows?.length) {
+            const pweeks = l.copilotWeeks && typeof l.copilotWeeks === 'object' ? l.copilotWeeks : {};
+            let pkey = null, pnow = null;
+            for (const win of cq.windows) {
+              const k = Object.keys(pweeks).find((x) => Math.abs(Number(x) - win.resets) <= CODEX_JITTER_MS) ?? String(win.resets);
+              const merged = codexTrail([...pairs(pweeks[k]), ...win.points], now);
+              if (JSON.stringify(merged.trail) !== JSON.stringify(pweeks[k])) { pweeks[k] = merged.trail; changed = true; }
+              if (win.current) { pkey = k; pnow = merged; anyKey = true; }
+            }
+            if (copilot.week && pnow) Object.assign(copilot.week, pnow);
+            copilot.weeks = earlierWeeks(pweeks, pkey);
+            l.copilotWeeks = pweeks;
+          }
+          if (changed || (anyKey && !exists(lfile))) writeAtomic(lfile, limitsState(l));
         });
       } catch (e) {
         process.stderr.write(`collect: limits not kept: ${e.message}\n`);
       }
     }
     if (limits) delete limits.obs;
-    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { claude: limits } }, null, opt.pretty ? 1 : 0) + '\n');
+    process.stdout.write(JSON.stringify({ v: V, at: now, limits: { claude: limits, ...(copilot ? { copilot } : {}) } }, null, opt.pretty ? 1 : 0) + '\n');
     return;
   }
 
@@ -1850,14 +2086,18 @@ async function main(argv) {
     }
   }
 
-  const res = finish(col, sources, home, now, (folders) => readEvals(folders, stateDir));
+  const copilotEvents = await readCopilotDb(home);
+  const copilotQuota = readCopilotQuota(home, now, false);
+  const res = finish(col, sources, home, now, (folders) => readEvals(folders, stateDir), copilotEvents);
   const limits = claudeLimits(home);
   const codex = res.codexLimits;
+  const copilot = copilotQuota ? copilotQuota.limits : null;
   if (codex) codex.weeks = earlierCodexWeeks(Object.fromEntries(res.codexWindows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), codex.week ? String(res.codexWindows.find((w) => w.current).resets) : null);
+  if (copilot) copilot.weeks = earlierWeeks(Object.fromEntries(copilotQuota.windows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), copilot.week ? String(copilotQuota.windows.find((w) => w.current).resets) : null);
   let rows = res.rows;
   let sessions = res.sessions;
   if (stateDir) {
-    try { ({ rows, sessions } = history(stateDir, res, limits, codex, now)); } catch (e) {
+    try { ({ rows, sessions } = history(stateDir, res, limits, codex, now, copilot, copilotQuota?.windows ?? null)); } catch (e) {
       process.stderr.write(`collect: history not kept: ${e.message}\n`);
     }
   }
@@ -1904,7 +2144,7 @@ async function main(argv) {
       ...(dk ? { docker: dk.status, dockerMs: dk.ms } : {}),
       ...(res.evals ? { evals: res.evals } : {}),
     },
-    limits: { claude: limits, codex },
+    limits: { claude: limits, codex, ...(copilot ? { copilot } : {}) },
     rows,
     sessions,
     older,

@@ -49,7 +49,8 @@ export function usableStart(dayMs) {
 export function usableMsBetween(from, to) {
   let total = 0;
   let day = localMidnight(from);
-  for (let i = 0; i < PACE_MAX_DAYS && day < to; i++) {
+  const maxDays = Math.max(PACE_MAX_DAYS, Math.ceil((to - from) / 86_400_000) + 2);
+  for (let i = 0; i < maxDays && day < to; i++) {
     const end = nextLocalMidnight(day);
     total += Math.max(0, Math.min(end, to) - Math.max(usableStart(day), from));
     day = end;
@@ -61,7 +62,8 @@ export function usableMsBetween(from, to) {
 export function addUsableMs(from, ms) {
   let left = ms;
   let day = localMidnight(from);
-  for (let i = 0; i < PACE_MAX_DAYS; i++) {
+  const maxDays = Math.max(PACE_MAX_DAYS, Math.ceil(ms / USABLE_DAY_MS) + 2);
+  for (let i = 0; i < maxDays; i++) {
     const end = nextLocalMidnight(day);
     const start = Math.max(usableStart(day), from);
     const span = Math.max(0, end - start);
@@ -143,7 +145,8 @@ export function evenAt(start, end, t) {
 export function bends(from, to) {
   const out = [from];
   let day = localMidnight(from);
-  for (let i = 0; i < PACE_MAX_DAYS + 1 && day < to; i++) {
+  const maxDays = Math.max(PACE_MAX_DAYS + 1, Math.ceil((to - from) / 86_400_000) + 3);
+  for (let i = 0; i < maxDays && day < to; i++) {
     const s = usableStart(day), e = nextLocalMidnight(day);
     if (s > from && s < to) out.push(s);
     if (e > from && e < to) out.push(e);

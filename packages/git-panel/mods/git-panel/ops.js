@@ -13,7 +13,8 @@
 //   { op: "switch", branch }                     a local branch
 //   { op: "track", name }                        a remote branch ("origin/x"), as a local one
 //   { op: "branch", name, at, go }               a new branch at `at`; go: switch to it
-//   { op: "branch-delete", name }                only one that is merged (`-d`)
+//   { op: "branch-delete", name, force? }        `-d` by default, `-D` when `force` is true
+//   { op: "remote-branch-delete", remote, branch }  deletes a branch on the remote
 //   { op: "tag", name, at }   { op: "tag-delete", name }   { op: "tag-push", name, remote }
 //   { op: "stash", message? }                    everything uncommitted, untracked files too
 //   { op: "stash-apply", ref }   { op: "stash-pop", ref }   { op: "stash-drop", ref }
@@ -170,12 +171,14 @@ export async function perform(r) {
       case "track": return done(await write(["switch", "--track", "--", r.name]), "The branch could not be switched to");
       case "branch": return done(await write(r.go ? ["switch", "-c", r.name, r.at] : ["branch", "--", r.name, r.at]), "The branch could not be made");
       case "branch-delete": {
-        const result = await write(["branch", "-d", "--", r.name]);
-        if (result.code !== 0 && result.stderr.includes("not fully merged")) {
+        const result = await write(["branch", r.force ? "-D" : "-d", "--", r.name]);
+        if (result.code !== 0 && !r.force && result.stderr.includes("not fully merged")) {
           return { error: `“${r.name}” has commits that are in no other branch. To delete it anyway: git branch -D ${r.name}` };
         }
         return done(result, "The branch could not be deleted");
       }
+      case "remote-branch-delete":
+        return done(await net(["push", r.remote, `:refs/heads/${r.branch}`]), "The remote branch could not be deleted");
       case "tag": return done(await write(["tag", "--", r.name, r.at]), "The tag could not be made");
       case "tag-delete": return done(await write(["tag", "-d", "--", r.name]), "The tag could not be deleted");
       case "tag-push": return done(await net(["push", r.remote, `refs/tags/${r.name}:refs/tags/${r.name}`]), "The push failed");

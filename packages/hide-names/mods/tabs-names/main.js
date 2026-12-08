@@ -57,7 +57,7 @@ function savedPanels() {
 
 // names: each toolbar button's width with its label (its padding, icon, gap and text at 12.5 px),
 // and with only its icon, so the squeeze makes room for Power Tools' extra buttons.
-const TOOL_WIDTH = { editor: 71, files: 64, search: 78, git: 54, changes: 86 };
+const TOOL_WIDTH = { editor: 71, files: 64, search: 78, git: 54, changes: 86, prs: 56 };
 const TOOL_ICON_WIDTH = 32;
 const EDITOR_GAP = 4;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
@@ -139,6 +139,7 @@ export default class Tabs extends View {
     if (value) {
       run("layout.select", { stack: "panel-body", child: value });
       run("layout.show", { id: "panel" });
+      if (value === "prs") run("pr-list.refresh");
     } else {
       run("layout.hide", { id: "panel" });
     }
@@ -316,6 +317,7 @@ export default class Tabs extends View {
     // and Editor (with File Editor installed and a tab selected) toggles a pane left of Files.
     const search = findNode(body, "search")?.content?.mod === "project-search";
     const git = findNode(body, "changes")?.content?.mod === "git-panel";
+    const prs = findNode(body, "prs")?.content?.mod === "pr-list";
     const editor = Boolean(this.hasEditor && selected);
     const editorOpen = editor && allPanes.some(p => p.tab === selected && p.mod === "file-editor");
     const tools = [
@@ -323,7 +325,9 @@ export default class Tabs extends View {
       enabled.includes("files") && "files",
       search && "search",
       enabled.includes("changes") && (git ? "git" : "changes"),
+      prs && "prs",
     ].filter(Boolean);
+    const available = [...enabled, ...(search ? ["search"] : []), ...(prs ? ["prs"] : [])];
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
     const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
@@ -409,7 +413,7 @@ export default class Tabs extends View {
         .when(c.active && !compact, el => el.child(foot("left").left(0)))
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
     };
-    this.syncPanel(space, panel, body, enabled, cx);
+    this.syncPanel(space, panel, body, available, cx);
     if (props()?.rail === true) {
       const railButton = (id, label, icon, on, click) => h_flex().id(id).size(28).flex_none().items_center().justify_center().rounded(7)
         .accessibility_label(label).tooltip(label).cursor_pointer()
@@ -425,7 +429,8 @@ export default class Tabs extends View {
           () => this.editorAction(selected, "toggle-editor"))))
         .when(enabled.includes("files"), el => el.child(railPanel("files", "Files", "mods/files/file.svg")))
         .when(search, el => el.child(railPanel("search", "Search", "mods/workspace-chrome/search.svg")))
-        .when(enabled.includes("changes"), el => el.child(railPanel("changes", git ? "Git" : "Changes", "mods/changes/changes.svg")));
+        .when(enabled.includes("changes"), el => el.child(railPanel("changes", git ? "Git" : "Changes", "mods/changes/changes.svg")))
+        .when(prs, el => el.child(railPanel("prs", "Pull Requests", "mods/pr-list/pull-request.svg")));
     }
     // names: Editor toggles a pane, while Files, Search and Git switch the side panel through togglePanel().
     const toolButton = (id, label, icon, on, click, tip) => h_flex().id(id).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
@@ -492,6 +497,7 @@ export default class Tabs extends View {
         .when(panelIcons && enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
         .when(panelIcons && search, el => el.child(panelButton("search", "Search", "mods/workspace-chrome/search.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", git ? "Git" : "Changes", "mods/changes/changes.svg")))
+        .when(panelIcons && prs, el => el.child(panelButton("prs", "PRs", "mods/pr-list/pull-request.svg")))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
           .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))

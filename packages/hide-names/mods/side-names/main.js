@@ -131,8 +131,18 @@ export default class SheetSide extends View {
         if (e.pressed_button !== "left") this.cancelSpaceDrag(cx);
       })
       .when(searchRow, el => el.child(h_flex().flex_none().px(8).child(this.search(t, mac, width))))
-      .child(this.heading(t, narrow ? "" : "Spaces").mt(1).mx(narrow ? 0 : 8)
-        .when(narrow, el => el.justify_center().px(0))
+      .child(this.heading(t, narrow ? "" : h_flex().gap(4).items_center()
+        .when(this.spaces.collapsibleIds.length > 0, el => {
+          const allFolded = this.spaces.allSpacesFolded();
+          return el.child(h_flex().id("sheet-spaces-fold-all").size(16).flex_none().items_center().justify_center().rounded(4)
+            .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+            .tooltip(allFolded ? "Expand all" : "Collapse all")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.spaces.toggleAllSpacesFold(cx))
+            .child(icon(allFolded ? "chevron-right" : "chevron-down", 11)));
+        })
+        .child("Spaces")).mt(1).mx(narrow ? 0 : 8).px(narrow ? 0 : 6)
+        .when(narrow, el => el.justify_center())
         .child(this.button(t, "sheet-new-space", "plus", "New space", (_e, cx) => this.newSpace(cx))))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)

@@ -436,3 +436,36 @@ test('weekSpan: the days of a weekly window', () => {
   assert.equal(weekSpan(new Date(2026, 10, 16, 6, 0).getTime()), '9–15 Nov');
   assert.equal(weekSpan(new Date(2026, 11, 7, 6, 0).getTime()), '30 Nov – 6 Dec');
 });
+
+test('Copilot monthly window: daily and hourly rows, 6-hour slots, models group, and burning', () => {
+  const monthMs = 30 * 86_400_000;
+  const monthResets = now + 15 * 86_400_000;
+  const doc = {
+    ...here,
+    limits: {
+      claude: null,
+      copilot: {
+        at: now, used: 460, entitlement: 10000,
+        week: { pct: 4.6, resets: monthResets, windowMs: monthMs, trail: [[now - 2 * 86_400_000, 2.0], [now, 4.6]] },
+        weeks: [{ resets: monthResets - monthMs, peak: 12 }],
+      },
+    },
+    rows: [
+      row({ d: day(-10), h: null, agent: 'copilot', model: 'gemini-4-neon', project: '/fixtures/u/a', cost: null, in: 100, out: 50, cw: 0, cr: 500 }),
+      row({ d: day(0), h: 10, agent: 'copilot', model: 'claude-sonnet-5.5', project: '/fixtures/u/b', cost: null, in: 200, out: 100, cw: 0, cr: 1000 }),
+    ],
+    recent: [{ agent: 'copilot', where: 'host', box: null, project: '/fixtures/u/b', cost15: 0, cost60: 0, n15: 1, n60: 2, tok60: 1300, last: now - 60_000 }],
+  };
+  const d = prepare([{ machine: null, doc }], now);
+  const w = weekView(d, now, 'copilot');
+  assert.equal(w.none, false);
+  assert.equal(w.windowMs, monthMs);
+  assert.equal(w.slotMs, 6 * 3_600_000);
+  assert.deepEqual(w.top, ['\n/fixtures/u/b', '\n/fixtures/u/a']);
+  assert.equal(w.tok, 1950);
+  assert.deepEqual(w.earlier, [{ resets: monthResets - monthMs, peak: 12 }]);
+  const rv = rangeView(d, 'month', null, now, []);
+  assert.equal(rv.pgroup.T, 1950);
+  assert.equal(rv.copilot.length, 2);
+  assert.equal(burning(d.recent, 3).copilot.rows[0].tok60, 1300);
+});

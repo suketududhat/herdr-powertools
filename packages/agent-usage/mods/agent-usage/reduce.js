@@ -156,15 +156,16 @@ export function prepare(docs, now) {
   const top = [];
   const recent = new Map();
   const docker = {};
-  let claude = null, codex = null, older = null, firstClaude = null, firstDay = null, tz = null, blocked = false;
+  let claude = null, codex = null, copilot = null, older = null, firstClaude = null, firstDay = null, tz = null, blocked = false;
   for (const { machine, doc } of docs) {
     if (!doc || !Array.isArray(doc.rows)) continue;
     if (machine === null) { older = doc.older ?? null; tz = doc.tz ?? null; }
     if (doc.took?.volumesBlocked) blocked = true;
     if (typeof doc.took?.docker === "string") docker[machine ?? ""] = doc.took.docker;
-    const lc = doc.limits?.claude, lx = doc.limits?.codex;
+    const lc = doc.limits?.claude, lx = doc.limits?.codex, lp = doc.limits?.copilot;
     if (lc && (!claude || lc.at > claude.at)) claude = lc;
     if (lx && (!codex || lx.at > codex.at)) codex = lx;
+    if (lp && (!copilot || lp.at > copilot.at)) copilot = lp;
     for (const r of doc.rows) {
       const p = project(machine, r.project ?? "");
       const dm = day(r.d);
@@ -190,7 +191,7 @@ export function prepare(docs, now) {
       if (!s || !Number.isFinite(s.last)) continue;
       const cost = typeof s.cost === "number" ? s.cost : null;
       top.push({
-        p: project(machine, s.project ?? ""), agent: s.agent === "codex" ? "codex" : "claude",
+        p: project(machine, s.project ?? ""), agent: s.agent === "codex" ? "codex" : s.agent === "copilot" ? "copilot" : "claude",
         title: typeof s.title === "string" && s.title.trim() ? s.title.trim() : null, last: s.last,
         tok: typeof s.tok === "number" ? s.tok : 0, cost, est: s.est === true && cost !== null ? cost : 0, sub: typeof s.sub === "number" ? s.sub : 0,
       });
@@ -251,7 +252,7 @@ export function prepare(docs, now) {
   top.sort((a, b) => b.tok - a.tok);
   // blocked: OrbStack's volumes did not answer on some machine (collector v1).
   return {
-    now, rows, sessions, projects: Object.fromEntries(projects), claude, codex, older, firstClaude, firstDay, tz, blocked,
+    now, rows, sessions, projects: Object.fromEntries(projects), claude, codex, copilot, older, firstClaude, firstDay, tz, blocked,
     top, docker, hasRecent: docs.some(({ doc }) => Array.isArray(doc?.recent)),
     recent: [...recent.values()].sort((a, b) => b.tok60 - a.tok60 || b.n60 - a.n60 || (a.p < b.p ? -1 : a.p > b.p ? 1 : 0))
       .map((x) => ({ ...x, cost60: round2(x.cost60) })),
@@ -260,7 +261,7 @@ export function prepare(docs, now) {
 
 // One entry a project and agent: { p, agent, tok60, cost60, est, n15, n60, last }.
 function addRecent(map, p, x) {
-  const agent = x.agent === "codex" ? "codex" : "claude";
+  const agent = x.agent === "codex" ? "codex" : x.agent === "copilot" ? "copilot" : "claude";
   const k = `${agent}\n${p}`;
   const o = map.get(k) ?? { p, agent, tok60: 0, cost60: 0, est: false, n15: 0, n60: 0, last: 0 };
   const cost = x.cost60 ?? 0;
@@ -271,10 +272,10 @@ function addRecent(map, p, x) {
 }
 
 // Each agent's Burning now: its first `most` projects of the last hour (by tokens), and what is
-// left as a count and tokens. → { claude: { rows, more, moreTok }, codex: { ... } }
+// left as a count and tokens. → { claude: { rows, more, moreTok }, codex: { ... }, copilot: { ... } }
 export function burning(recent, most) {
   const out = {};
-  for (const agent of ["claude", "codex"]) {
+  for (const agent of ["claude", "codex", "copilot"]) {
     const mine = recent.filter((x) => x.agent === agent);
     const rest = mine.slice(most);
     out[agent] = { rows: mine.slice(0, most), more: rest.length, moreTok: rest.reduce((a, x) => a + x.tok60, 0) };
@@ -289,10 +290,14 @@ function weigher(rows) {
   return (x) => x.T;
 }
 
-// The rows of one agent in [start, upto), hourly only (the week fits in the collector's hourly days).
-function windowRows(data, agent, start, upto) {
+// The rows of one agent in [start, upto); includes daily rows when the window is longer than a week.
+function windowRows(data, agent, start, upto, allowDaily = false) {
   const out = [];
-  for (const r of data.rows) if (r.a === agent && r.t !== null && r.t + HOUR_MS > start && r.t < upto) out.push(r);
+  for (const r of data.rows) {
+    if (r.a !== agent) continue;
+    if (r.t !== null) { if (r.t + HOUR_MS > start && r.t < upto) out.push(r); }
+    else if (allowDaily && r.day + DAY_MS > start && r.day < upto) out.push(r);
+  }
   return out;
 }
 
@@ -303,25 +308,28 @@ function rank(rows, w) {
   return [...m].sort((a, b) => b[1] - a[1]);
 }
 
-// One agent's weekly limit (`agent`: "claude" or "codex"), at `now`.
+// One agent's quota window (`agent`: "claude", "codex", or "copilot"), at `now`.
 export function weekView(data, now, agent = "claude") {
-  const lim = agent === "codex" ? data.codex : data.claude;
+  const lim = agent === "codex" ? data.codex : agent === "copilot" ? data.copilot : data.claude;
   const week = lim?.week;
+  const windowMs = week?.windowMs ?? WEEK_MS;
+  const long = windowMs > WEEK_MS;
+  const slotMs = long ? 6 * HOUR_MS : HOUR_MS;
   const earlier = (Array.isArray(lim?.weeks) ? lim.weeks : [])
     .filter((w) => w && typeof w.peak === "number" && (!week?.resets || w.resets < week.resets - 3 * HOUR_MS))
     .sort((a, b) => b.resets - a.resets).slice(0, 6).reverse().map((w) => ({ resets: w.resets, peak: w.peak }));
   // Without a reading the projects of the last seven days still get their colors.
   if (!week || week.pct == null || !week.resets || week.resets <= now) {
-    const rows = windowRows(data, agent, now - WEEK_MS, now);
-    return { agent, none: true, stale: week?.resets && week.resets <= now ? week.resets : null, top: rank(rows, weigher(rows)).slice(0, TOP).map(([k]) => k), fiveHour: lim?.fiveHour ?? null, at: lim?.at ?? null, earlier };
+    const rows = windowRows(data, agent, now - windowMs, now, long);
+    return { agent, none: true, windowMs, stale: week?.resets && week.resets <= now ? week.resets : null, top: rank(rows, weigher(rows)).slice(0, TOP).map(([k]) => k), fiveHour: lim?.fiveHour ?? null, at: lim?.at ?? null, earlier };
   }
-  const end = week.resets, start = end - WEEK_MS, upto = Math.min(now, end);
-  const rows = windowRows(data, agent, start, upto);
+  const end = week.resets, start = end - windowMs, upto = Math.min(now, end);
+  const rows = windowRows(data, agent, start, upto, long);
   const wt = weigher(rows);
   const ranked = rank(rows, wt);
   const top = ranked.slice(0, TOP).map(([k]) => k);
   const slot = new Map(top.map((k, i) => [k, i]));
-  const slots = Math.max(1, Math.ceil((upto - start) / HOUR_MS));
+  const slots = Math.max(1, Math.ceil((upto - start) / slotMs));
   const bands = top.length + 1;
   const per = Array.from({ length: bands }, () => new Float64Array(slots));
   let total = 0, cost = 0, tok = 0, est = 0;
@@ -329,12 +337,13 @@ export function weekView(data, now, agent = "claude") {
     cost += r.cost; tok += r.T; est += r.est;
     const v = wt(r);
     if (!v) continue;
-    const i = Math.min(slots - 1, Math.max(0, Math.floor((r.t - start) / HOUR_MS)));
+    const rt = r.t !== null ? r.t : r.day + 12 * HOUR_MS;
+    const i = Math.min(slots - 1, Math.max(0, Math.floor((rt - start) / slotMs)));
     per[slot.get(r.p) ?? top.length][i] += v;
     total += v;
   }
   const times = [start];
-  for (let i = 1; i < slots; i++) times.push(start + i * HOUR_MS);
+  for (let i = 1; i < slots; i++) times.push(start + i * slotMs);
   times.push(upto);
   // The limit's percentage is not in the rows: the weight so far is scaled to the readings. Where
   // the collector and the statusline kept readings of this week (trail, samples), the curve
@@ -398,7 +407,7 @@ export function weekView(data, now, agent = "claude") {
   const points = bandCost.map((c) => (total > 0 ? c / total * week.pct : 0));
   const share = ranked.map(([k, v]) => [k, round2(total > 0 ? v / total * week.pct : 0)]);
   const ptsRest = round2(share.slice(POINTS_MOST).reduce((a, x) => a + x[1], 0) + (total > 0 ? 0 : week.pct));
-  const p = pace(week.pct, end, now);
+  const p = pace(week.pct, end, now, windowMs);
   const v = p ? verdict(p) : null;
   const even = bends(start, end).map((t) => [t, evenAt(start, end, t)]);
   let projection = null;
@@ -411,7 +420,7 @@ export function weekView(data, now, agent = "claude") {
     projection = bends(now, to).map((t) => [t, Math.min(100, week.pct + rate * usableMsBetween(now, t))]);
   }
   return {
-    agent, none: false, start, end, now: upto, pct: week.pct, at: lim.at, fiveHour: lim.fiveHour ?? null,
+    agent, none: false, windowMs, slotMs, start, end, now: upto, pct: week.pct, at: lim.at, fiveHour: lim.fiveHour ?? null,
     samples, pace: p, verdict: v, burst: burn(week, lim.at, now), top, times, tops, even, projection,
     cost: round2(cost), tok, est: round2(est), earlier, points, pts: share.slice(0, POINTS_MOST), ptsRest,
     readings: pts.slice(1).map(([t, v]) => [t, v]),
@@ -578,12 +587,16 @@ export function rangeView(data, id, filter, now, claims) {
     for (const b of boxes) machines.push(mrow(b));
   }
 
-  // Models, one unit: each model's share is of every token of the range, both agents; each
+  // Models, one unit: each model's share is of every token of the range, all agents; each
   // agent's group keeps its own totals. A model with no price says so (`priced`).
-  const groups = { claude: { T: 0, cost: 0, est: 0, models: new Map() }, codex: { T: 0, cost: 0, est: 0, models: new Map() } };
+  const groups = {
+    claude: { T: 0, cost: 0, est: 0, models: new Map() },
+    codex: { T: 0, cost: 0, est: 0, models: new Map() },
+    copilot: { T: 0, cost: 0, est: 0, models: new Map() },
+  };
   let subT = 0;
   for (const r of mine) {
-    const g = groups[r.a === "codex" ? "codex" : "claude"];
+    const g = groups[r.a === "codex" ? "codex" : r.a === "copilot" ? "copilot" : "claude"];
     g.T += r.T; g.cost += r.cost; g.est += r.est;
     if (r.sub) subT += r.T;
     const m = g.models.get(r.model) ?? { T: 0, cost: 0, est: 0, priced: false };
@@ -607,7 +620,8 @@ export function rangeView(data, id, filter, now, claims) {
 
   return {
     id, filter, segKeys, T, cost: round2(cost), est: round2(est), n, tokens, sessions: sess, unit, bars, most, prev, projects, sparks, biggest,
-    machines, claude: list(groups.claude), codex: list(groups.codex), cgroup: total(groups.claude), xgroup: total(groups.codex),
+    machines, claude: list(groups.claude), codex: list(groups.codex), copilot: list(groups.copilot),
+    cgroup: total(groups.claude), xgroup: total(groups.codex), pgroup: total(groups.copilot),
     sub: T > 0 ? subT / T : null, older, empty: mine.length === 0,
   };
 }

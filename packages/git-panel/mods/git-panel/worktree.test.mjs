@@ -113,3 +113,35 @@ test("denied access reports an error and keeps the selected worktree for retry",
     assert.equal(panel.root, chosen);
     assert.equal(panel.error, null);
   });
+
+test("switching between contexts restores the cached snapshot immediately and skips git log when unchanged", async t => {
+  const { root, chosen, exec } = fixture(t);
+  let logs = 0;
+  const countingExec = (command, args, opts) => {
+    if (command === "git" && args.includes("log")) logs++;
+    return exec(command, args, opts);
+  };
+  const { panel, folder, refresh } = selected(root, chosen, countingExec);
+  await refresh();
+  assert.equal(panel.root, chosen);
+  assert.equal(panel.commits.length, 1);
+  const firstLogs = logs;
+  assert.equal(firstLogs, 1);
+
+  // Switch to the main worktree, then switch back to `chosen`.
+  delete panel.choice[folder];
+  await refresh();
+  assert.equal(panel.root, root);
+  assert.equal(logs, 2);
+
+  // Switching back restores `chosen` synchronously before the background read completes,
+  // and revalidation skips `git log` because `stamp` matches.
+  panel.choice[folder] = chosen;
+  const { cx, settle } = events();
+  panel.refresh(cx);
+  assert.equal(panel.root, chosen);
+  assert.equal(panel.commits.length, 1);
+  await settle();
+  assert.equal(panel.root, chosen);
+  assert.equal(logs, 2);
+});

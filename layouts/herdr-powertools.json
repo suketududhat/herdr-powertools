@@ -247,7 +247,7 @@
           "id": "usage-side",
           "type": "block",
           "size": {
-            "px": 62
+            "px": 32
           },
           "content": {
             "mod": "agent-usage",
@@ -415,6 +415,13 @@
                                 "child": "files"
                               }
                             }
+                          }
+                        },
+                        {
+                          "id": "prs",
+                          "type": "block",
+                          "content": {
+                            "mod": "pr-list"
                           }
                         }
                       ]

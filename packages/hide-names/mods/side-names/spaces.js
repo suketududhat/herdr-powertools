@@ -141,6 +141,7 @@ export class SpaceList {
     this.newTabOverlayId = null;
     this.newTabHoverToken = 0;
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
+    this.collapsibleIds = [];
     this.machines = [];
     this.machinesLoaded = false;
     try {
@@ -149,6 +150,7 @@ export class SpaceList {
       for (const state of Object.values(this.reconnecting)) state.busy = false;
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
+    try { this.foldedSpaces = new Set(JSON.parse(localStorage.getItem("spaces.folded") ?? "[]")); } catch { this.foldedSpaces = new Set(); }
     if (checking()) return;
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
@@ -400,10 +402,12 @@ export class SpaceList {
     const placed = new Set(); // repos whose worktrees are listed (under the first of its spaces)
     for (const r of list) {
       if (nested(r)) continue;
-      out.push({ ...r, tree: false });
-      if (!r.g || r.g.linked || placed.has(r.g.repo)) continue;
+      const kids = (!r.g || r.g.linked || placed.has(r.g.repo)) ? [] : (worktrees.get(r.g.repo) ?? []);
+      const shownKidIds = kids.filter(k => this.shown.has(k.w.id)).map(k => k.w.id);
+      out.push({ ...r, tree: false, parentId: null, kidIds: shownKidIds });
+      if (!kids.length) continue;
       placed.add(r.g.repo);
-      for (const k of worktrees.get(r.g.repo) ?? []) out.push(k);
+      for (const k of kids) out.push({ ...k, parentId: r.w.id, kidIds: [] });
     }
     // Simulate the batch so later indexes include earlier moves. An attempted
     // write can lose a sync conflict: allow the echo to settle before retrying.
@@ -427,15 +431,42 @@ export class SpaceList {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
+  toggleSpaceFold(id, cx) {
+    if (this.foldedSpaces.has(id)) this.foldedSpaces.delete(id);
+    else this.foldedSpaces.add(id);
+    this.save("spaces.folded", [...this.foldedSpaces]);
+    cx.notify();
+  }
+
+  allSpacesFolded() {
+    return this.collapsibleIds.length > 0 && this.collapsibleIds.every(id => this.foldedSpaces.has(id));
+  }
+
+  toggleAllSpacesFold(cx) {
+    if (this.allSpacesFolded()) {
+      for (const id of this.collapsibleIds) this.foldedSpaces.delete(id);
+    } else {
+      for (const id of this.collapsibleIds) this.foldedSpaces.add(id);
+    }
+    this.save("spaces.folded", [...this.foldedSpaces]);
+    cx.notify();
+  }
+
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed, sp, ms, colors) {
     const rows = this.ordered(sp, ms);
+    this.collapsibleIds = rows
+      .filter(r => (this.nestedTabs && (r.w.tabs?.length ?? 0) > 0) || (r.kidIds?.length ?? 0) > 0)
+      .map(r => r.w.id);
+    const visible = collapsed ? rows : rows.filter(r => !r.parentId || !this.foldedSpaces.has(r.parentId));
     const allPanes = this.nestedTabs && !collapsed ? panes() : [];
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
     const draw = r => {
       const fill = markFill(t, colors[r.w.id]);
       return collapsed ? this.compact(r, t, fill) : this.row(r, t, fill, fromIndex, sp, allPanes);
     };
+    const activeIndexIn = list => list.findIndex(r => r.w.active
+      || (!collapsed && this.foldedSpaces.has(r.w.id) && (r.kidIds ?? []).some(id => sp.find(s => s.id === id)?.active)));
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
@@ -448,13 +479,13 @@ export class SpaceList {
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
-      if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex(r => r.w.active);
-      return rows.map(draw);
+      if (loading(null) && !visible.length) return [loadingRow(null)];
+      this.activeAt = activeIndexIn(visible);
+      return visible.map(draw);
     }
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
-      const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+      const mine = visible.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
       const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
       const connected = !m || machine?.state === "connected";
@@ -508,7 +539,7 @@ export class SpaceList {
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
       const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
-      const first = folded ? -1 : mine.findIndex(r => r.w.active);
+      const first = folded ? -1 : activeIndexIn(mine);
       if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
       before += items.length;
       return items;
@@ -599,22 +630,49 @@ export class SpaceList {
         .child(svg("mods/pane/close.svg").size(11))));
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp, allPanes = []) {
+  row({ w, i, g, tree, kidIds = [] }, t, fill, fromIndex, sp, allPanes = []) {
     const on = w.active;
     const hot = this.hoverSpace === w.id;
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
     const stop = (_e, cx) => cx.stop_propagation();
+    const tabs = this.nestedTabs ? (w.tabs ?? []) : [];
+    const kids = kidIds.map(id => sp.find(s => s.id === id)).filter(Boolean);
+    const collapsible = tabs.length > 0 || kids.length > 0;
+    const folded = collapsible && this.foldedSpaces.has(w.id);
+    const hasActiveKid = folded && kids.some(k => k.active);
+    const highlight = (on && (!this.nestedTabs || folded || tabs.length === 0)) || hasActiveKid;
+    const rank = { blocked: 3, done: 2, working: 1 };
+    const foldedStatus = folded
+      ? [w.status, ...kids.map(k => k.status)].reduce((best, s) => (rank[s] ?? 0) > (rank[best] ?? 0) ? s : best, null)
+      : null;
+    const chevron = collapsible
+      ? h_flex()
+        .id(`space-fold-${w.id}`)
+        .size(16)
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(4)
+        .text_color(t.dim)
+        .hover(s => s.bg(t.selected).text_color(t.foreground))
+        .cursor_pointer()
+        .tooltip(folded ? "Expand" : "Collapse")
+        .on_mouse_down("left", stop)
+        .on_mouse_up("left", stop)
+        .on_click((_e, cx) => { cx.stop_propagation(); this.toggleSpaceFold(w.id, cx); })
+        .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none())
+      : div().w(16).flex_none();
     const spaceRow = v_flex()
       .relative()
       .id(`space-${w.id}`)
-      .px(8)
+      .px(6)
       .h(tree ? 28 : 30)
       .flex_none()
       .justify_center()
       .rounded(7)
-      .when(on && !this.nestedTabs, (el) => el.bg(t.selected))
-      .when(!on || this.nestedTabs, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(highlight, (el) => el.bg(t.selected))
+      .when(!highlight, (el) => el.hover((s) => s.bg(t.hover)))
       .on_hover((hovered, cx) => {
         if (hovered) this.hoverSpace = w.id;
         else if (this.hoverSpace === w.id) this.hoverSpace = null;
@@ -654,14 +712,24 @@ export class SpaceList {
       .on_mouse_down("right", () => this.menu(w))
       .child(
         h_flex()
-          .gap(9)
+          .gap(7)
           .items_center()
-          .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
-          .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
-          .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
-            .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
-          .child(div().flex_initial().min_w(SIDE_MIN).truncate().when(on && this.nestedTabs, el => el.font_medium()).text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
+          .when(Boolean(tree), el => el.pl(16))
+          .child(
+            h_flex()
+              .gap(4)
+              .flex_none()
+              .items_center()
+              .child(chevron)
+              .when(Boolean(tree), el => el.child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
+              .when(!tree && letters, el => el.child(letterMark(w.name, fill, 18, 10.5)))
+              .when(!tree && !letters, el => el.child(h_flex().w(15).flex_none().items_center().justify_center()
+                .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill)))),
+          )
+          .child(div().flex_initial().min_w(SIDE_MIN).truncate().when((on || hasActiveKid) && this.nestedTabs, el => el.font_medium()).text_color(on || hasActiveKid ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .when(foldedStatus === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
+          .when(foldedStatus === "blocked" || foldedStatus === "done", el => el.child(div().size(6).rounded(3).flex_none().bg(t[foldedStatus])))
           .when(this.nestedTabs && hot, el => el.child(h_flex().id(`space-new-tab-${w.id}`).size(20).flex_none().items_center().justify_center().rounded(5)
             .text_color(t.dim).hover(s => s.bg(t.selected).text_color(t.foreground)).cursor_pointer()
             .accessibility_label("New Copilot tab")
@@ -712,15 +780,14 @@ export class SpaceList {
             })
             .child(svg("mods/workspace-chrome/plus.svg").size(12)))),
       );
-    if (!this.nestedTabs) return spaceRow;
-    const tabs = w.tabs ?? [];
+    if (!this.nestedTabs || folded) return spaceRow;
     return v_flex()
       .id(`space-group-${w.id}`)
       .flex_none()
       .child(spaceRow)
       .when(tabs.length > 0, el => el.child(
         v_flex()
-          .ml(tree ? 28 : 15)
+          .ml(tree ? 36 : 20)
           .pl(8)
           .mb(3)
           .gap(1)

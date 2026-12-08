@@ -41,7 +41,7 @@ f=$(ls -1t "$@" | head -n 1)
 tail -c 524288 "$f" | grep '"rate_limits":{' | tail -n 8`;
 const MONO = () => settings()?.font_family ?? "JetBrains Mono";
 // The agents' own icons, in full color, from the app's home.
-export const ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg" };
+export const ICON = { claude: "icons/claude.svg", codex: "icons/codex.svg", copilot: "icons/copilot.svg" };
 export const agentIcon = (agent, size) => image(ICON[agent] ?? ICON.claude).w(size).h(size).flex_none();
 
 function find(node, id) {
@@ -63,11 +63,20 @@ function snapshotCodex(s) {
   };
 }
 
+function snapshotCopilot(s) {
+  const w = s?.weeks?.copilot;
+  if (!w || w.none || w.pct == null || !w.end) return null;
+  return {
+    at: w.at ?? s?.copilot?.at ?? null,
+    week: { pct: w.pct, resets: w.end, windowMs: w.windowMs ?? WEEK_MS, samples: w.samples ?? [], at: w.at },
+  };
+}
+
 export function publishLimits(s) {
   if ((shared(DASHBOARD_LIMITS)?.at ?? 0) >= s.at) return;
   const w = s.weeks.claude;
   const claude = w?.at != null ? { at: w.at, pct: w.pct ?? null, resets: w.end ?? null, samples: w.samples ?? [], fiveHour: w.fiveHour ?? null } : null;
-  setShared(DASHBOARD_LIMITS, { at: s.at, claude, codex: snapshotCodex(s) });
+  setShared(DASHBOARD_LIMITS, { at: s.at, claude, codex: snapshotCodex(s), copilot: snapshotCopilot(s) });
 }
 
 export default class Glance {
@@ -75,6 +84,7 @@ export default class Glance {
     this.role = role;
     this.reading = null;   // Claude's limits and the time of their reading
     this.codex = null;     // { week, short }: the session file's or the snapshot's, by codexPick
+    this.copilot = null;   // { at, week }: Copilot's monthly premium-request quota
     this.codexKeep = { week: null, short: null }; // codexPick's held readings and resets, by kind
     this.codexAt = 0;
     this.dashboardAt = 0;
@@ -97,6 +107,7 @@ export default class Glance {
     this.dashboardAt = update.at;
     this.reading = update.claude;
     this.codex = update.codex;
+    this.copilot = update.copilot ?? null;
     this.codexAt = update.at;
     return this.updateShown(now);
   }
@@ -113,7 +124,8 @@ export default class Glance {
     const dashboardAt = this.dashboardAt;
     try {
       const checkCodex = forceCodex || now - this.codexAt >= CODEX_EVERY;
-      const [local, codex] = await Promise.all([this.readClaude(), checkCodex ? this.readCodex() : this.codex]);
+      const [limits, codex] = await Promise.all([this.readLimits(), checkCodex ? this.readCodex() : this.codex]);
+      const local = limits.claude;
       if (this.syncDashboard(Date.now())) cx.notify();
       // A dashboard collection or a manual refresh can finish while a poll is in flight.
       if (id !== this.pollId || dashboardAt !== this.dashboardAt) return;
@@ -126,6 +138,7 @@ export default class Glance {
         this.reading = local;
       } else this.reading = collected ?? null;
       this.codex = codex;
+      this.copilot = limits.copilot ?? shared(DASHBOARD_LIMITS)?.copilot ?? null;
       if (checkCodex) this.codexAt = now;
       if (this.updateShown(Date.now())) cx.notify();
     } finally {
@@ -137,7 +150,7 @@ export default class Glance {
   }
 
   updateShown(now) {
-    const shown = widgetRows(this.reading, this.codex, now);
+    const shown = widgetRows(this.reading, this.codex, now, this.copilot);
     const sig = JSON.stringify(shown);
     if (sig === this.sig) return false;
     this.sig = sig;
@@ -145,28 +158,37 @@ export default class Glance {
     return true;
   }
 
-  // Claude's reading: the collector's limits step, else the cache file alone (the highest of the
-  // window, fromCache).
-  async readClaude() {
+  // Claude's and Copilot's readings: the collector's limits step, else the cache file / snapshot.
+  async readLimits() {
     try {
       const r = await exec("node", [COLLECT(), "--limits"], { timeout: LIMITS_TIMEOUT });
-      const c = r.code === 0 ? JSON.parse(r.stdout)?.limits?.claude : undefined;
-      if (c === null) return null;
-      if (c && typeof c === "object") {
-        const w = c.week;
-        return w && w.pct != null ? { pct: w.pct, resets: w.resets, samples: w.samples ?? [], fiveHour: c.fiveHour ?? null, at: c.at ?? null, checked: true } : null;
+      if (r.code === 0) {
+        const parsed = JSON.parse(r.stdout)?.limits;
+        const c = parsed?.claude;
+        const claude = c && typeof c === "object" && c.week && c.week.pct != null
+          ? { pct: c.week.pct, resets: c.week.resets, samples: c.week.samples ?? [], fiveHour: c.fiveHour ?? null, at: c.at ?? null, checked: true }
+          : null;
+        const p = parsed?.copilot;
+        const copilot = p && typeof p === "object" && p.week && p.week.pct != null
+          ? { at: p.at ?? null, week: p.week }
+          : null;
+        return { claude, copilot };
       }
     } catch {}
-    let reading, at = null;
+    let reading = null, at = null;
     try { reading = fromCache(await readTextFile(CACHE())); } catch {}
-    if (!reading) return null;
-    try {
-      const mac = app()?.platform !== "linux";
-      const r = await exec("stat", mac ? ["-f", "%m", CACHE()] : ["-c", "%Y", CACHE()], { timeout: 5000 });
-      const s = Number(r.stdout.trim());
-      if (r.code === 0 && Number.isFinite(s)) at = s * 1000;
-    } catch {}
-    return { ...reading, at };
+    if (reading) {
+      try {
+        const mac = app()?.platform !== "linux";
+        const r = await exec("stat", mac ? ["-f", "%m", CACHE()] : ["-c", "%Y", CACHE()], { timeout: 5000 });
+        const s = Number(r.stdout.trim());
+        if (r.code === 0 && Number.isFinite(s)) at = s * 1000;
+      } catch {}
+      reading = { ...reading, at };
+    }
+    let copilot = null;
+    try { copilot = snapshotCopilot(JSON.parse(await readTextFile(SNAPSHOT()) ?? "null")); } catch {}
+    return { claude: reading, copilot };
   }
 
   // Codex's reading: the newest session file's or the snapshot's, per window kind (codexPick).
@@ -195,7 +217,7 @@ export default class Glance {
     const rows = this.shown ?? [];
     const t = theme(), width = sidebarWidth();
     return width < 160
-      ? v_flex().size_full().items_center().pb(2).child(this.rail(t, rows)).child(this.refreshButton(t))
+      ? h_flex().size_full().items_center().justify_center().child(this.rail(t, rows))
       : this.side(t, rows, width);
   }
 
@@ -220,54 +242,36 @@ export default class Glance {
   }
 
   tip(x) {
-    return `${x.label}${x.weekly ? " week" : ""} · ${x.pct}% used · ${x.words}${x.rate ? ` · last hour ${x.rate}` : ""}`;
+    const period = x.period ? ` ${x.period}` : x.weekly ? " week" : "";
+    return `${x.label}${period} · ${x.pct}% used · ${x.words}${x.rate ? ` · last hour ${x.rate}` : ""}`;
   }
 
   side(t, rows, width) {
-    const el = v_flex().id("usage-side").size_full().px(16).justify_center().gap(4).cursor_pointer()
+    const el = h_flex().id("usage-side").size_full().px(14).items_center().gap(8).cursor_pointer()
       .hover((st) => st.bg(t.hover)).on_click(() => this.open());
-    if (!rows.length) return el.child(h_flex().items_center()
+    if (!rows.length) return el
       .child(div().flex_1().text_size(11.5).text_color(t.dim).child("No reading yet"))
-      .child(this.refreshButton(t)));
+      .child(this.refreshButton(t));
 
     const mono = MONO();
+    el.tooltip(rows.map((r) => this.tip(r)).join("\n"));
     if (rows.length === 1) {
       const x = rows[0];
-      el.child(h_flex().gap(5).items_center()
-        .child(agentIcon(x.agent, 12))
-        .child(div().flex_1().text_size(11.5).text_color(x.old ? t.dim : t.muted).child(x.weekly ? `${x.label} week` : x.label))
-        .child(div().font_family(mono).text_size(13).font_semibold().text_color(x.old ? t.dim : t.foreground).child(`${x.pct}%`)));
-      el.child(this.track(t, x, 4, 8));
+      el.child(agentIcon(x.agent, 13))
+        .when(width >= 210, (d) => d.child(div().flex_none().text_size(11.5).text_color(x.old ? t.dim : t.muted).child(x.label)))
+        .child(div().flex_1().min_w(28).child(this.track(t, x, 4, 8)))
+        .child(div().flex_none().font_family(mono).text_size(12).font_semibold().text_color(x.old ? t.dim : t.foreground).child(`${x.pct}%`));
     } else {
-      el.gap(5);
       for (const x of rows) {
-        const row = h_flex().id(`usage-row-${x.agent}`).h(13).gap(width < 210 ? 4 : 8).items_center()
-          .when(width < 250, (d) => d.tooltip(this.tip(x)))
-          .on_hover((over, cx) => {
-            if (!over && this.hoverAgent !== x.agent) return;
-            this.hoverAgent = over ? x.agent : null;
-            cx.notify();
-          });
-        row.child(h_flex().w(width < 210 ? 62 : 74).flex_none().gap(5).items_center()
+        const item = h_flex().id(`usage-row-${x.agent}`).flex_1().min_w(0).gap(5).items_center()
+          .tooltip(this.tip(x))
           .child(agentIcon(x.agent, 12))
-          .child(div().text_size(11.5).text_color(x.old ? t.dim : t.muted).child(x.label)))
-          .child(div().flex_1().min_w(0).child(this.track(t, x, 4, 8)))
-          .child(div().w(32).flex_none().text_right().font_family(mono).text_size(12).font_semibold().text_color(x.old ? t.dim : t.foreground).child(`${x.pct}%`));
-        el.child(row);
+          .child(div().flex_1().min_w(16).child(this.track(t, x, 4, 8)))
+          .child(div().flex_none().font_family(mono).text_size(11.5).font_semibold().text_color(x.old ? t.dim : t.foreground).child(`${x.pct}%`));
+        el.child(item);
       }
     }
-
-    const x = widgetForecast(rows, this.hoverAgent);
-    const color = x.old ? t.dim : x.level === "ok" ? t.muted : levelColor(x.level, t);
-    const footer = h_flex().id("usage-forecast").gap(6).items_center().text_size(11.5)
-      .tooltip(x.agent ? this.tip(x) : rows.map((r) => this.tip(r)).join("\n"))
-      .when(Boolean(x.agent), (d) => d.child(agentIcon(x.agent, 12)))
-      .child(div().flex_1().min_w(0).truncate().text_color(color).child(x.words));
-    if (x.rate && width >= 250) footer.child(div().flex_none().font_family(mono).text_size(11).text_color(t.muted).child(x.rate));
-    const working = agents().filter((a) => a.status === "working").length;
-    if (working) footer.child(div().size(5).rounded(2.5).flex_none().bg(t.working).loop("opacity", { from: 0.25, to: 1, period: 1600 }))
-      .child(div().flex_none().text_color(t.muted).child(String(working)));
-    return el.child(footer.child(this.refreshButton(t)));
+    return el.child(this.refreshButton(t));
   }
 
   rail(t, rows) {
