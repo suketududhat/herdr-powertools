@@ -300,6 +300,7 @@ export default class GitPanel extends View {
     this.commits = []; this.rows = []; this.width = 1; this.index = new Map(); this.pills = new Map();
     this.limit = PAGE; this.more = false; this.paged = null; this.stamp = null;
     this.sel = null; this.details = new Map(); this.empty = null; this.offer = null; this.wanted = null;
+    this.wasDirty = false; this.manualSel = false;
     this.closedDirs = new Set();
     this.job = null;
     this.error = null; this.note = null; this.busy = null; this.stale = true; this.last = 0;
@@ -439,6 +440,13 @@ export default class GitPanel extends View {
     // What was selected may be gone: a commit rewritten, the last change committed.
     if (this.offer && this.offer.branch !== st.branch) this.offer = null;
     if (this.sel?.kind === "work" && !dirty && !this.offer) this.sel = null;
+    // Auto-switch to uncommitted/staged changes when they appear or when no other selection was manually picked.
+    if (dirty && (!this.wasDirty || !this.manualSel) && this.sel?.kind !== "work" && !this.sel?.other) {
+      this.sel = { kind: "work" };
+      this.manualSel = false;
+    }
+    if (!dirty) this.manualSel = false;
+    this.wasDirty = dirty;
     // Of two commits compared, the one still there stays selected by itself.
     if (this.sel?.kind === "commit" && this.sel.other && !this.index.has(this.sel.other)) this.sel = { kind: "commit", sha: this.sel.sha };
     if (this.sel?.kind === "commit" && !this.index.has(this.sel.sha)) this.sel = this.sel.other ? { kind: "commit", sha: this.sel.other } : null;
@@ -816,6 +824,7 @@ export default class GitPanel extends View {
   // `reveal`: also scroll the graph to it. Not for a click on a row, which is on screen.
   pick(sel, reveal) {
     this.sel = sel;
+    this.manualSel = sel.kind !== "work";
     if (sel.kind !== "work") this.offer = null;
     if (sel.kind === "commit") {
       this.load(sel.sha);

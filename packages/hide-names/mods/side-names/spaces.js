@@ -5,7 +5,7 @@
 
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, closeOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { spaces, machines, panes, run, openOverlay, closeOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions, notify } from "herdr";
 import * as alias from "./alias.js";
 
 const cleanTabTitle = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -124,6 +124,8 @@ export class SpaceList {
     this.checked = {}; // location key -> when it was last looked at
     this.unsure = new Set(); // locations git couldn't answer for (a machine away)
     this.pending = new Set(); // locations to look at next
+    this.gitBusy = {}; // space id -> "pull" | "push" | "fetch"
+    this.seenGitOp = 0;
     this.busy = {}; // pane -> an agent working or a program in front of its shell
     this.ready = {}; // machine -> its layout was readable at the last look
     this.at = {}; // space -> its location key at the last look
@@ -372,7 +374,7 @@ export class SpaceList {
   }
 
   menu(w) {
-    openOverlay({ mod: "side-names", kind: "popup", width: 216, height: 260, props: { menu: "space", space: w.id } });
+    openOverlay({ mod: "side-names", kind: "popup", width: 216, height: 360, props: { menu: "space", space: w.id } });
   }
 
   orderingDue(now, ms) {
@@ -546,11 +548,60 @@ export class SpaceList {
     });
   }
 
+  runGitOp(w, op, cx) {
+    if (!w || this.gitBusy[w.id]) return;
+    const allPanes = panes();
+    const cwd = place(w, allPanes);
+    if (!cwd) return;
+    const on = w.machine ?? null;
+    const key = `${on ?? ""}\0${cwd}`;
+    this.gitBusy[w.id] = op;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      try {
+        const args =
+          op === "pull"
+            ? ["-c", "credential.interactive=never", "pull", "--ff-only"]
+            : op === "push"
+              ? ["-c", "credential.interactive=never", "push"]
+              : ["-c", "credential.interactive=never", "fetch", "--prune"];
+        const res = await exec("git", args, { cwd, on, timeout: 60000 });
+        if (res.code !== 0) {
+          const msg = (res.stderr || res.stdout || `git ${op} failed`).trim().split(/\r?\n/)[0];
+          notify({ title: `${w.name}: git ${op} failed`, body: msg, level: "error" });
+        } else {
+          const verb = op === "pull" ? "Pulled" : op === "push" ? "Pushed" : "Fetched";
+          notify({ title: `${verb} ${w.name}`, level: "success", timeout: 2500 });
+        }
+      } catch (e) {
+        notify({ title: `${w.name}: git ${op} failed`, body: String(e?.message ?? e), level: "error" });
+      } finally {
+        delete this.gitBusy[w.id];
+        this.refreshGit([key], cx);
+        cx.notify();
+      }
+    });
+  }
+
+  checkGitOp(sp, cx) {
+    const req = shared("side-names.git-op");
+    if (!req || !req.at || req.at === this.seenGitOp) return;
+    this.seenGitOp = req.at;
+    const w = sp.find((s) => s.id === req.space);
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      if (shared("side-names.git-op")?.at === req.at) setShared("side-names.git-op", null);
+      if (w && ["pull", "push", "fetch"].includes(req.op)) this.runGitOp(w, req.op, cx);
+    });
+  }
+
   // Only what's unusual, after the name: "herdr \u00b7 spike \u21912 \u21931". The repo or
   // branch goes when the name already says it (a worktree is named after its branch),
   // and master/main go: nearly every space is on one. When the row is full, it
   // and the name both start from their text's width and give way in proportion.
-  gitTail(g, tree, name, t) {
+  gitTail(w, g, tree, name, t) {
     const raw = g.branch ?? "detached";
     const fullName = name.toLowerCase();
     const emoji = EMOJI.exec(name)?.[0];
@@ -562,17 +613,69 @@ export class SpaceList {
     const branch = same(raw) || raw === "master" || raw === "main" ? "" : raw;
     const repo = tree || same(g.name) ? "" : g.name;
     const where = [repo, branch].filter(Boolean).join(" \u00b7 ");
+    const busy = this.gitBusy[w.id];
+    const stop = (_e, cx) => cx.stop_propagation();
+
     return h_flex()
       .flex_auto()
       .min_w(where ? SIDE_MIN : 0)
-      .gap(5)
+      .gap(4)
       .justify_end()
       .items_center()
       .text_size(11.5)
       .text_color(t.dim)
       .when(Boolean(where), (el) => el.child(div().min_w(0).max_w(110).truncate().tooltip(where).child(where)))
-      .when(g.ahead > 0, (el) => el.child(div().flex_none().child(`\u2191${g.ahead}`)))
-      .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
+      .when(Boolean(busy), (el) =>
+        el.child(
+          h_flex()
+            .flex_none()
+            .gap(3)
+            .items_center()
+            .text_color(t.accent)
+            .tooltip(busy === "pull" ? "Pulling…" : busy === "push" ? "Pushing…" : "Fetching…")
+            .child(svg("mods/workspace-chrome/spinner.svg").size(10).spin(900)),
+        ),
+      )
+      .when(!busy && g.ahead > 0, (el) =>
+        el.child(
+          div()
+            .id(`space-push-${w.id}`)
+            .flex_none()
+            .px(4)
+            .py(1)
+            .rounded(4)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.selected).text_color(t.foreground))
+            .tooltip(`Push ${g.ahead} ${g.ahead === 1 ? "commit" : "commits"} (git push)`)
+            .on_mouse_down("left", stop)
+            .on_mouse_up("left", stop)
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.runGitOp(w, "push", cx);
+            })
+            .child(`\u2191${g.ahead}`),
+        ),
+      )
+      .when(!busy && g.behind > 0, (el) =>
+        el.child(
+          div()
+            .id(`space-pull-${w.id}`)
+            .flex_none()
+            .px(4)
+            .py(1)
+            .rounded(4)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.selected).text_color(t.foreground))
+            .tooltip(`Pull ${g.behind} ${g.behind === 1 ? "commit" : "commits"} (git pull --ff-only)`)
+            .on_mouse_down("left", stop)
+            .on_mouse_up("left", stop)
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.runGitOp(w, "pull", cx);
+            })
+            .child(`\u2193${g.behind}`),
+        ),
+      );
   }
 
   tabRow(w, tab, t, allPanes) {
@@ -727,7 +830,7 @@ export class SpaceList {
                 .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill)))),
           )
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().when((on || hasActiveKid) && this.nestedTabs, el => el.font_medium()).text_color(on || hasActiveKid ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .child(g ? this.gitTail(w, g, tree, w.name, t) : div().flex_1())
           .when(foldedStatus === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
           .when(foldedStatus === "blocked" || foldedStatus === "done", el => el.child(div().size(6).rounded(3).flex_none().bg(t[foldedStatus])))
           .when(this.nestedTabs && hot, el => el.child(h_flex().id(`space-new-tab-${w.id}`).size(20).flex_none().items_center().justify_center().rounded(5)

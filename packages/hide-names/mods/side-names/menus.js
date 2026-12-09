@@ -127,7 +127,7 @@ export class SidebarMenu {
     ];
   }
 
-  spaceItems() {
+  spaceItems(t) {
     const { space: id } = this.options;
     const command = (label, icon, name) => ({ label, icon, hint: formatShortcut(keys().find(b => b.section === "global"
       && (b.action === name || b.action === `${name}:${id}`))?.keys, window()?.platform === "macos"), action: () => {
@@ -140,9 +140,24 @@ export class SidebarMenu {
         ...(action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }),
         props: { space: id, action, ...(action === "new" ? { argv: ["copilot"] } : {}) } });
     } });
+    const gitOp = (label, glyphChar, op, separated = false) => ({
+      label,
+      glyph: div().w(14).flex_none().text_center().text_size(12.5).text_color(t.muted).child(glyphChar),
+      separated,
+      action: () => {
+        closeOverlay(props().overlay);
+        setShared("side-names.git-op", { at: Date.now(), space: id, op });
+      },
+    });
     return [
       command("Rename", "square-pen", "space.rename"),
-      ...(this.git ? [worktree("New worktree", "new"), worktree("Open worktree", "open")] : []),
+      ...(this.git ? [
+        gitOp("Pull", "↓", "pull", true),
+        gitOp("Push", "↑", "push"),
+        gitOp("Fetch", "↻", "fetch"),
+        { ...worktree("New worktree", "new"), separated: true },
+        worktree("Open worktree", "open"),
+      ] : []),
       ...(this.git === "linked" ? [worktree("Remove worktree", "remove")] : []),
       { label: "Color", icon: "circle-check", action: () => { this.colors = !this.colors; this.colorAt = -1; } },
       { ...command("Close", "x", "space.close"), separated: true },
@@ -194,7 +209,7 @@ export class SidebarMenu {
   }
 
   render(t) {
-    const menu = this.options.menu === "space" ? this.spaceItems()
+    const menu = this.options.menu === "space" ? this.spaceItems(t)
       : this.options.menu === "new-tab" ? this.newTabItems(t)
       : this.machines();
     const selected = shared("space.colors")?.[this.options.space] ?? DEFAULT_COLOR;

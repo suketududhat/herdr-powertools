@@ -115,9 +115,10 @@ export default class SheetSide extends View {
     });
   }
 
-  spaceList(t, narrow, mac, width) {
+  spaceList(t, narrow, mac, width, cx) {
     const searchRow = mac && !narrow && !window()?.fullscreen;
     const allSpaces = spaces();
+    if (!checking()) this.spaces.checkGitOp(allSpaces, cx);
     const spaceRows = this.spaces.rows(t, narrow, allSpaces);
     const active = allSpaces.find(s => s.active)?.id;
     if (active !== this.revealed || this.spaces.activeAt !== this.revealedAt || this.narrow !== narrow) {
@@ -172,7 +173,7 @@ export default class SheetSide extends View {
           .on_click(toggleSidebar).child("»"))));
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     if (this.menu) return this.menu.render(t);
     const root = layout();
@@ -184,7 +185,7 @@ export default class SheetSide extends View {
       case "top": return this.top(t, narrow, window()?.platform === "macos", width);
       case "foot": return this.footer(t, narrow);
       case "agents": return this.agents ? this.agentList(t, narrow) : div().size_full();
-      default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width) : div().size_full();
+      default: return this.spaces ? this.spaceList(t, narrow, window()?.platform === "macos", width, cx) : div().size_full();
     }
   }
 }
