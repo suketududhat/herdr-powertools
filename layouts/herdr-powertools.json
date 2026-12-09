@@ -360,7 +360,7 @@
                         "color": "accent"
                       },
                       "focus_lone": false,
-                      "veil": 0.3,
+                      "veil": 0,
                       "lone": true,
                       "header": {
                         "content": {

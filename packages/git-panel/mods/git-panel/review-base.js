@@ -1,6 +1,6 @@
 // The two branch pickers use the refs the panel has already read on the checkout's machine.
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, Scrollbar, ScrollHandle } from "gpui-base";
 import { props, closeOverlay, theme, nextCommand, keys } from "herdr";
 import { request, perform } from "./ops.js";
 
@@ -165,9 +165,10 @@ export default class BranchPicker {
       .child(Input.new(this.input).w_full().h(32).px(8).rounded(6).border_1().border_color(t.input).bg(t.background))
       .child(div().flex_1().min_h(0).relative()
         .child(rows.length
-          ? v_flex().id("git-branch-matches").absolute().inset_0().overflow_y_scrollbar().track_scroll(this.scroll)
+          ? v_flex().id("git-branch-matches").absolute().inset_0().overflow_y_scroll().track_scroll(this.scroll)
             .children(rows.map((row, i) => this.row(t, row, i === selected)))
-          : div().p(6).text_color(t.dim).child("No matching branches")))
+          : div().p(6).text_color(t.dim).child("No matching branches"))
+        .when(rows.length > 0, (e) => e.child(Scrollbar.vertical("git-branch-matches").absolute().inset_0())))
       .when(Boolean(this.error), (e) => e.child(h_flex().px(8).py(5).gap(8).items_center().rounded(6).bg(t.raised).text_size(11).text_color(t.ansi1)
         .child(div().flex_1().min_w(0).truncate().tooltip(this.error).child(this.error))
         .child(div().id("git-branch-err-close").flex_none().cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground))

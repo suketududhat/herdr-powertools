@@ -1191,7 +1191,7 @@ export default class GitPanel extends View {
   // A foldable heading of the Refs view.
   section(t, name, label, count) {
     const open = !this.folded[name];
-    return h_flex().id(`git-sec-${name}`).h(26).px(8).gap(5).items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.text_color(t.foreground))
+    return h_flex().id(`git-sec-${name}`).h(26).flex_none().px(8).gap(5).items_center().rounded(6).cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.text_color(t.foreground))
       .on_click((_e, cx) => { this.fold(name); cx.notify(); })
       .child(svg(CHROME(open ? "chevron-down" : "chevron-right")).size(11).flex_none())
       .child(div().child(label.toUpperCase()))
@@ -1200,7 +1200,7 @@ export default class GitPanel extends View {
 
   // One line of the Refs view: an icon, a name, and what is said after it.
   line(t, id, o) {
-    return h_flex().id(id).w_full().min_w(0).overflow_hidden().h(26).px(8).pl(o.indent ? 24 : 8).gap(7).items_center().rounded(6).cursor_pointer()
+    return h_flex().id(id).w_full().min_w(0).overflow_hidden().h(26).flex_none().px(8).pl(o.indent ? 24 : 8).gap(7).items_center().rounded(6).cursor_pointer()
       .when(Boolean(o.selected), (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
       .on_click((e, cx) => { (e.click_count > 1 && o.twice ? o.twice : o.click)?.(cx); cx.notify(); })
       .on_mouse_down("right", () => o.menu?.())
@@ -1263,7 +1263,7 @@ export default class GitPanel extends View {
           menu: () => this.menu({ kind: "tag", name: tag.name, sha: tag.sha, release: release ?? null }),
         }));
       }
-      if (shown.length < this.tags.length) out.push(div().id("git-all-tags").h(24).px(27).flex().items_center().text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
+      if (shown.length < this.tags.length) out.push(div().id("git-all-tags").h(24).flex_none().px(27).flex().items_center().text_size(11).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground))
         .on_click((_e, cx) => { this.allTags = true; cx.notify(); }).child(`Show all ${this.tags.length}`));
     }
     out.push(this.section(t, "stashes", "Stashes", this.stashes.length));

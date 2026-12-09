@@ -1,11 +1,15 @@
-// Simple Pull Requests sidebar panel: lists open GitHub PRs for the active
-// terminal's repository via `gh pr list` and opens a clicked PR in the browser.
+// Pull Requests sidebar panel: lists open GitHub PRs for the active
+// terminal's repository via `gh pr list` and opens a clicked PR in the `pr-view` pane.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
-import { spaces, panes, focused, exec, theme, props, layout, checking, nextCommand } from "herdr";
+import { spaces, panes, focused, exec, theme, props, layout, checking, nextCommand, run, shared, setShared, openOverlay } from "herdr";
+import CreatePrDialog from "./create-pr.js";
 
 const MOD = "pr-list";
+const VIEW_MOD = "pr-view";
+const VIEW_OPEN = `${VIEW_MOD}.open`;
+const REFRESH_KEY = `${MOD}.refresh`;
 const REFRESH_MS = 60000;
 const TIMEOUT_MS = 20000;
 const LIMIT = 50;
@@ -108,6 +112,12 @@ function cleanError(err) {
 
 export default class PullRequests extends View {
   init(_props, cx) {
+    const p = props() ?? {};
+    if (p.createPr) {
+      this.dialog = new CreatePrDialog();
+      this.dialog.init(p, cx);
+      return;
+    }
     this.cache = new Map();
     this.loc = null;
     this.key = "";
@@ -118,6 +128,7 @@ export default class PullRequests extends View {
     this.fetchedAt = 0;
     this.token = 0;
     this.wasVisible = false;
+    this.seenRefresh = 0;
 
     if (!checking()) {
       cx.timer.every(1000, () => {
@@ -214,13 +225,76 @@ export default class PullRequests extends View {
     }
   }
 
+  openPr(pr) {
+    if (!this.loc?.cwd || !pr?.number) return;
+    const space = spaces().find((s) => s.active);
+    const f = focused();
+    const tab = f?.tab ?? space?.tabs?.find((t) => t.active)?.id ?? space?.tabs?.[0]?.id;
+    if (!tab) return;
+    const here = panes().filter((p) => p.tab === tab);
+    const existing = here.find((p) => p.mod === VIEW_MOD);
+    const beside = here.find((p) => p.pane === f?.pane) ?? here[0];
+    if (!existing && !beside) return;
+    setShared(VIEW_OPEN, {
+      tab,
+      cwd: this.loc.cwd,
+      on: this.loc.on ?? null,
+      number: pr.number,
+      url: typeof pr.url === "string" ? pr.url : null,
+      preview: pr,
+      at: Date.now(),
+    });
+    if (existing) run("pane.focus", { pane: existing.pane });
+    else run("pane.split", { pane: beside.pane, direction: "right", mod: VIEW_MOD, props: { tab } });
+  }
+
+  checkRefresh(cx) {
+    const sig = shared(REFRESH_KEY);
+    if (!sig || !sig.at || sig.at === this.seenRefresh) return;
+    this.seenRefresh = sig.at;
+    if (this.loc?.cwd && sig.cwd === this.loc.cwd && (sig.on ?? null) === (this.loc.on ?? null) && !this.loading) {
+      this.load(this.loc, cx);
+    }
+  }
+
+  openCreateDialog() {
+    if (!this.loc?.cwd) return;
+    const space = spaces().find((s) => s.active);
+    const f = focused();
+    const tab = f?.tab ?? space?.tabs?.find((t) => t.active)?.id ?? space?.tabs?.[0]?.id ?? null;
+    openOverlay({
+      mod: MOD,
+      kind: "dialog",
+      width: 560,
+      height: 520,
+      props: { createPr: { cwd: this.loc.cwd, on: this.loc.on ?? null, tab } },
+    });
+  }
+
   render(cx) {
+    if (this.dialog) return this.dialog.render(cx);
     const t = theme();
     const shown = visible();
-    if (!checking()) this.syncContext(shown, cx);
+    if (!checking()) {
+      this.syncContext(shown, cx);
+      this.checkRefresh(cx);
+    }
 
     const p = props();
     const bare = p?.bare === true || (!p?.overlay && inSheet());
+
+    const newBtn = h_flex()
+      .id("pr-new")
+      .size(24)
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .cursor_pointer()
+      .text_color(t.muted)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip("New pull request")
+      .on_click(() => this.openCreateDialog())
+      .child(svg(`mods/${MOD}/plus.svg`).size(13));
 
     const refreshBtn = h_flex()
       .id("pr-refresh")
@@ -266,6 +340,7 @@ export default class PullRequests extends View {
         ),
       )
       .child(div().flex_1())
+      .when(Boolean(this.loc?.cwd), (el) => el.child(newBtn))
       .child(refreshBtn);
 
     const row = (pr) => {
@@ -305,8 +380,11 @@ export default class PullRequests extends View {
         .rounded(6)
         .cursor_pointer()
         .hover((s) => s.bg(t.hover))
-        .tooltip(`#${pr.number} ${pr.title}`)
-        .on_click((_e, cx) => {
+        .tooltip(`#${pr.number} ${pr.title} — click to inspect`)
+        .on_click(() => {
+          this.openPr(pr);
+        })
+        .on_mouse_down("right", (_e, cx) => {
           if (/^https?:\/\//i.test(url)) cx.open_url(url);
         })
         .child(
