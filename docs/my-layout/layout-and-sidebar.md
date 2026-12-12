@@ -8,7 +8,7 @@ Personal customizations across `layouts/herdr-powertools.json`, `packages/hide-n
 - **Unfocused pane veil:** `main.content.pane.veil` is `0` (no dimming of inactive panes).
 - **Compact usage bar:** `usage-side` is `32px` tall at the top of the left sidebar.
 - **Right icon rail:** `tabs` is a `38px` vertical rail (`window_drag: true`) running `tabs-names` with `props: { "rail": true }`.
-- **Side panel stack (`panel-body`):** `files` (`file-explorer`), `changes` (`git-panel`), `search` (`project-search`), and `prs` (`pr-list`).
+- **Side panel stack (`panel-body`):** `files` (`file-explorer`), `changes` (`git-panel`), `search` (`project-search`), `prs` (`pr-list`), and `plan` (`copilot-plan`).
 
 ## Left Sidebar (`side-names`)
 
@@ -25,4 +25,5 @@ Mounted in `spaces` with `props: { "part": "spaces", "nestedTabs": true }`:
 
 ## Right Icon Rail (`tabs-names`)
 
-- Renders icon-only panel toggles (`Editor`, `Files`, `Search`, `Git`, `Pull Requests`) with hover tooltips while preserving per-space panel memory and shortcuts (`Alt+E`, `Alt+G`, `Alt+Shift+F`).
+- Renders icon-only panel toggles (`Editor`, `Files`, `Search`, `Git`, `Pull Requests`, `Plan`) with hover tooltips while preserving per-space panel memory and shortcuts (`Alt+E`, `Alt+G`, `Alt+Shift+F`).
+- `Plan` (`copilot-plan`) shows a status dot when the active Copilot CLI session has a `plan.md` or SQLite `todos`, auto-opens when `plan.md` is created/updated for the active session, and can open `plan.md` directly in `file-editor`.

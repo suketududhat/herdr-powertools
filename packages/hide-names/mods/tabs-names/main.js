@@ -57,7 +57,7 @@ function savedPanels() {
 
 // names: each toolbar button's width with its label (its padding, icon, gap and text at 12.5 px),
 // and with only its icon, so the squeeze makes room for Power Tools' extra buttons.
-const TOOL_WIDTH = { editor: 71, files: 64, search: 78, git: 54, changes: 86, prs: 56 };
+const TOOL_WIDTH = { editor: 71, files: 64, search: 78, git: 54, changes: 86, prs: 56, plan: 58 };
 const TOOL_ICON_WIDTH = 32;
 const EDITOR_GAP = 4;
 // names: how far (px at zoom 1) the pointer moves with a tab held before it is a drag, so a plain
@@ -140,6 +140,7 @@ export default class Tabs extends View {
       run("layout.select", { stack: "panel-body", child: value });
       run("layout.show", { id: "panel" });
       if (value === "prs") run("pr-list.refresh");
+      else if (value === "plan") run("copilot-plan.refresh");
     } else {
       run("layout.hide", { id: "panel" });
     }
@@ -318,6 +319,7 @@ export default class Tabs extends View {
     const search = findNode(body, "search")?.content?.mod === "project-search";
     const git = findNode(body, "changes")?.content?.mod === "git-panel";
     const prs = findNode(body, "prs")?.content?.mod === "pr-list";
+    const plan = findNode(body, "plan")?.content?.mod === "copilot-plan";
     const editor = Boolean(this.hasEditor && selected);
     const editorOpen = editor && allPanes.some(p => p.tab === selected && p.mod === "file-editor");
     const tools = [
@@ -326,8 +328,9 @@ export default class Tabs extends View {
       search && "search",
       enabled.includes("changes") && (git ? "git" : "changes"),
       prs && "prs",
+      plan && "plan",
     ].filter(Boolean);
-    const available = [...enabled, ...(search ? ["search"] : []), ...(prs ? ["prs"] : [])];
+    const available = [...enabled, ...(search ? ["search"] : []), ...(prs ? ["prs"] : []), ...(plan ? ["plan"] : [])];
     const windows = w?.platform === "windows";
     const rowWidth = (this.rowWidth ?? Infinity) / settings().zoom;
     const captions = w?.buttons ? 3 * (windows ? 28 : 22) + 2 * 8 + 16 : 0;
@@ -415,14 +418,28 @@ export default class Tabs extends View {
     };
     this.syncPanel(space, panel, body, available, cx);
     if (props()?.rail === true) {
-      const railButton = (id, label, icon, on, click) => h_flex().id(id).size(28).flex_none().items_center().justify_center().rounded(7)
+      const planBadge = shared("copilot-plan.badge");
+      const hasPlanSignal = Boolean(planBadge && (planBadge.hasPlan || planBadge.total > 0));
+      const planTip = planBadge?.total > 0
+        ? `Plan (${planBadge.done}/${planBadge.total} done)`
+        : planBadge?.hasPlan
+          ? "Plan (plan.md active)"
+          : "Plan";
+      const planDotColor = planBadge?.blocked > 0
+        ? t.ansi3
+        : planBadge?.total > 0 && planBadge.done === planBadge.total
+          ? t.ansi2
+          : t.accent;
+      const railButton = (id, label, icon, on, click, dotColor = null) => h_flex().id(id).relative().size(28).flex_none().items_center().justify_center().rounded(7)
         .accessibility_label(label).tooltip(label).cursor_pointer()
         .when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)
-        .on_click(click).child(svg(icon).size(15));
-      const railPanel = (id, label, icon) => {
+        .on_click(click)
+        .child(svg(icon).size(15))
+        .when(Boolean(dotColor), el => el.child(div().absolute().top(4).right(4).size(5).rounded(3).bg(dotColor)));
+      const railPanel = (id, label, icon, dotColor = null) => {
         const on = panel && !panel.hidden && body?.active === id;
-        return railButton(`panel-${id}`, label, icon, on, (_e, cx) => this.togglePanel(id, cx));
+        return railButton(`panel-${id}`, label, icon, on, (_e, cx) => this.togglePanel(id, cx), dotColor);
       };
       return v_flex().id("tool-rail").size_full().py(8).gap(4).items_center()
         .when(editor, el => el.child(railButton("toggle-editor", "Editor", "mods/workspace-chrome/square-pen.svg", editorOpen,
@@ -430,7 +447,8 @@ export default class Tabs extends View {
         .when(enabled.includes("files"), el => el.child(railPanel("files", "Files", "mods/files/file.svg")))
         .when(search, el => el.child(railPanel("search", "Search", "mods/workspace-chrome/search.svg")))
         .when(enabled.includes("changes"), el => el.child(railPanel("changes", git ? "Git" : "Changes", "mods/changes/changes.svg")))
-        .when(prs, el => el.child(railPanel("prs", "Pull Requests", "mods/pr-list/pull-request.svg")));
+        .when(prs, el => el.child(railPanel("prs", "Pull Requests", "mods/pr-list/pull-request.svg")))
+        .when(plan, el => el.child(railPanel("plan", planTip, "mods/copilot-plan/plan-icon.svg", hasPlanSignal ? planDotColor : null)));
     }
     // names: Editor toggles a pane, while Files, Search and Git switch the side panel through togglePanel().
     const toolButton = (id, label, icon, on, click, tip) => h_flex().id(id).h(28).px(9).gap(6).flex_none().items_center().rounded(7)
@@ -498,6 +516,7 @@ export default class Tabs extends View {
         .when(panelIcons && search, el => el.child(panelButton("search", "Search", "mods/workspace-chrome/search.svg")))
         .when(panelIcons && enabled.includes("changes"), el => el.child(panelButton("changes", git ? "Git" : "Changes", "mods/changes/changes.svg")))
         .when(panelIcons && prs, el => el.child(panelButton("prs", "PRs", "mods/pr-list/pull-request.svg")))
+        .when(panelIcons && plan, el => el.child(panelButton("plan", "Plan", "mods/copilot-plan/plan-icon.svg")))
         .when(w?.buttons, el => el.child(h_flex().ml(compact ? 0 : 16).gap(compact ? 4 : 8).flex_none()
           .child(button("minimize", windowIcon("min"), "Minimize", () => run("window.minimize"), !windows, captionSize))
           .child(button("maximize", windowIcon(w.maximized ? "restore" : "max"), w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), !windows, captionSize))

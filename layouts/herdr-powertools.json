@@ -423,6 +423,13 @@
                           "content": {
                             "mod": "pr-list"
                           }
+                        },
+                        {
+                          "id": "plan",
+                          "type": "block",
+                          "content": {
+                            "mod": "copilot-plan"
+                          }
                         }
                       ]
                     }
