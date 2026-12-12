@@ -4,8 +4,8 @@
 // one-click Approve, and Merge (default merge commit, repo auto-deletes branch).
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, Scrollbar, ScrollHandle } from "gpui-base";
-import { panes, exec, theme, settings, props, run, shared, setShared, checking } from "herdr";
+import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { spaces, panes, exec, theme, settings, props, run, shared, setShared, checking } from "herdr";
 import { buildTree, filterFiles } from "./tree.js";
 import {
   splitDiff,
@@ -24,6 +24,10 @@ const REFRESH_LIST = "pr-list.refresh";
 const FRESH = 10000;
 const TIMEOUT_MS = 30000;
 const DIFF_TIMEOUT_MS = 45000;
+const POLL_TICK_MS = 5000;
+const POLL_FAST_MS = 15000;
+const POLL_IDLE_MS = 60000;
+const OVERVIEW_STALE_MS = 15000;
 const MEM_CACHE_MAX = 16;
 const DISK_CACHE_MAX = 8;
 const DISK_DIFF_MAX = 120000;
@@ -41,6 +45,7 @@ const PR_FIELDS = [
   "url",
   "author",
   "headRefName",
+  "headRefOid",
   "baseRefName",
   "additions",
   "deletions",
@@ -88,6 +93,7 @@ function readDiskCache(key) {
       const diffs = typeof raw.rawDiff === "string" && raw.rawDiff ? splitDiff(raw.rawDiff) : new Map();
       return {
         pr: raw.pr,
+        checks: Array.isArray(raw.checks) ? raw.checks : null,
         files: raw.files,
         diffs,
         parsedCache: new Map(),
@@ -97,6 +103,16 @@ function readDiskCache(key) {
     }
   } catch {}
   return null;
+}
+
+// `gh pr checks --json` exits 0 (pass/skip), 1 (fail), or 8 (pending) while still printing JSON.
+function parseChecksOutput(res) {
+  try {
+    const parsed = JSON.parse(res?.stdout || "null");
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function reviewKey(req) {
@@ -121,12 +137,16 @@ export default class PullRequestView extends View {
     this.token = 0;
     this.req = null;
     this.pr = null;
+    this.checks = null;
     this.files = [];
     this.diffs = new Map();
     this.parsedCache = new Map();
     this.cache = new Map();
     this.loading = false;
+    this.metaLoading = false;
     this.diffLoading = false;
+    this.metaAt = 0;
+    this.metaToken = 0;
     this.error = null;
     this.actionError = null;
     this.actionNotice = null;
@@ -139,9 +159,12 @@ export default class PullRequestView extends View {
     this.expanded = new Set();
     this.reviewed = new Set();
     this.selectedPath = null;
+    this.pendingScrollPath = null;
+    this.lastClickX = null;
+    this.cardsWidth = 0;
     this.filterText = "";
     this.lastTitled = null;
-    this.cardsScroll = ScrollHandle.new();
+    this.cardsScroll = VirtualListScrollHandle.new();
 
     this.filterInput = InputState.new({ placeholder: "Filter files..." });
     this.filterInput.on("change", (_e, cx) => {
@@ -151,6 +174,8 @@ export default class PullRequestView extends View {
 
     if (checking()) return;
 
+    cx.timer.every(POLL_TICK_MS, (cx) => this.maybePoll(cx));
+
     try {
       const last = JSON.parse(localStorage.getItem("pr-view:last") ?? "null");
       if (last?.cwd && last?.number) {
@@ -158,6 +183,28 @@ export default class PullRequestView extends View {
       }
     } catch {
       /* nothing to restore */
+    }
+  }
+
+  isActivePane() {
+    if (!this.tab) return false;
+    const activeSpace = spaces().find((s) => s.active);
+    if (!activeSpace) return false;
+    const activeTab = activeSpace.tabs?.find((tb) => tb.active);
+    if (!activeTab || activeTab.id !== this.tab) return false;
+    return panes().some((p) => p.mod === MOD && p.tab === this.tab);
+  }
+
+  maybePoll(cx) {
+    if (!this.req?.cwd || !this.req?.number || this.loading || this.metaLoading || this.busyAction) return;
+    if (!this.isActivePane()) return;
+    const state = String(this.pr?.state ?? "OPEN").toUpperCase();
+    if (state === "MERGED" || state === "CLOSED") return;
+    const checks = summarizeChecks(this.checks ?? this.pr?.statusCheckRollup);
+    const fast = checks.pending > 0 || this.pr?.mergeable === "UNKNOWN" || this.pr?.mergeStateStatus === "UNKNOWN";
+    const interval = fast ? POLL_FAST_MS : POLL_IDLE_MS;
+    if (Date.now() - this.metaAt >= interval) {
+      this.refreshMeta(cx);
     }
   }
 
@@ -192,7 +239,7 @@ export default class PullRequestView extends View {
 
   saveCache(req, patch) {
     const key = prCacheKey(req);
-    const prev = this.cache.get(key) ?? { pr: null, files: [], diffs: new Map(), parsedCache: new Map(), rawDiff: null, at: 0 };
+    const prev = this.cache.get(key) ?? { pr: null, checks: null, files: [], diffs: new Map(), parsedCache: new Map(), rawDiff: null, at: 0 };
     const next = { ...prev, ...patch, at: Date.now() };
     this.cache.delete(key);
     this.cache.set(key, next);
@@ -202,7 +249,7 @@ export default class PullRequestView extends View {
     }
     if (next.pr) {
       const storedDiff = typeof next.rawDiff === "string" && next.rawDiff.length <= DISK_DIFF_MAX ? next.rawDiff : null;
-      this.remember(diskCacheKey(key), JSON.stringify({ pr: next.pr, files: next.files, rawDiff: storedDiff, at: next.at }));
+      this.remember(diskCacheKey(key), JSON.stringify({ pr: next.pr, checks: next.checks, files: next.files, rawDiff: storedDiff, at: next.at }));
       try {
         const idx = JSON.parse(localStorage.getItem(CACHE_INDEX_KEY) ?? "[]");
         const list = Array.isArray(idx) ? idx.filter((k) => k !== key) : [];
@@ -238,15 +285,19 @@ export default class PullRequestView extends View {
       }
       if (cached) {
         this.pr = cached.pr;
+        this.checks = cached.checks ?? null;
         this.files = cached.files;
         this.diffs = cached.diffs;
         this.parsedCache = cached.parsedCache;
       } else {
         this.pr = o.preview ?? null;
+        this.checks = null;
         this.files = [];
         this.diffs = new Map();
         this.parsedCache = new Map();
       }
+      this.metaAt = 0;
+      this.metaLoading = false;
       this.expanded = new Set();
       this.closedDirs = new Set();
       this.selectedPath = null;
@@ -262,7 +313,9 @@ export default class PullRequestView extends View {
     if (!this.req?.cwd || !this.req?.number || checking()) return;
     const req = this.req;
     const token = ++this.token;
+    const metaToken = ++this.metaToken;
     this.loading = true;
+    this.metaLoading = true;
     this.diffLoading = true;
     this.error = null;
 
@@ -276,6 +329,11 @@ export default class PullRequestView extends View {
         ["pr", "view", String(req.number), "--json", PR_FIELDS],
         { cwd: req.cwd, on: req.on, timeout: TIMEOUT_MS },
       );
+      const checksPromise = exec(
+        "gh",
+        ["pr", "checks", String(req.number), "--json", "name,state,bucket,link,workflow"],
+        { cwd: req.cwd, on: req.on, timeout: TIMEOUT_MS },
+      ).catch(() => null);
       const diffPromise = exec(
         "gh",
         ["pr", "diff", String(req.number)],
@@ -283,12 +341,14 @@ export default class PullRequestView extends View {
       );
 
       try {
-        const res = await viewPromise;
+        const [res, checksRes] = await Promise.all([viewPromise, checksPromise]);
         if (token !== this.token) return;
         if (res.code !== 0) throw new Error(res.stderr || "gh pr view failed");
         const data = JSON.parse(res.stdout || "null");
         if (!data) throw new Error("Empty pull request response.");
+        const parsedChecks = parseChecksOutput(checksRes);
         this.pr = data;
+        if (parsedChecks) this.checks = parsedChecks;
         this.files = (Array.isArray(data.files) ? data.files : []).map((f) => ({
           path: f.path,
           add: Number(f.additions) || 0,
@@ -296,13 +356,16 @@ export default class PullRequestView extends View {
           mark: changeMark(f.changeType),
           changeType: f.changeType || "MODIFIED",
         }));
+        this.metaAt = Date.now();
         this.loading = false;
+        if (metaToken === this.metaToken) this.metaLoading = false;
         this.error = null;
-        this.saveCache(req, { pr: this.pr, files: this.files });
+        this.saveCache(req, { pr: this.pr, checks: this.checks, files: this.files });
         cx.notify();
       } catch (e) {
         if (token !== this.token) return;
         this.loading = false;
+        if (metaToken === this.metaToken) this.metaLoading = false;
         this.error = cleanError(e);
         cx.notify();
       }
@@ -322,6 +385,89 @@ export default class PullRequestView extends View {
         if (token === this.token) {
           this.diffLoading = false;
           cx.notify();
+        }
+      }
+    });
+  }
+
+  refreshMeta(cx) {
+    if (!this.req?.cwd || !this.req?.number || checking() || this.loading || this.metaLoading) return;
+    const req = this.req;
+    const token = this.token;
+    const metaToken = ++this.metaToken;
+    const prevSha = this.pr?.headRefOid ?? null;
+    this.metaLoading = true;
+
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      if (token !== this.token || metaToken !== this.metaToken) return;
+      cx.notify();
+
+      const viewPromise = exec(
+        "gh",
+        ["pr", "view", String(req.number), "--json", PR_FIELDS],
+        { cwd: req.cwd, on: req.on, timeout: TIMEOUT_MS },
+      );
+      const checksPromise = exec(
+        "gh",
+        ["pr", "checks", String(req.number), "--json", "name,state,bucket,link,workflow"],
+        { cwd: req.cwd, on: req.on, timeout: TIMEOUT_MS },
+      ).catch(() => null);
+
+      let headChanged = false;
+      try {
+        const [res, checksRes] = await Promise.all([viewPromise, checksPromise]);
+        if (token !== this.token || metaToken !== this.metaToken) return;
+        if (res.code === 0) {
+          const data = JSON.parse(res.stdout || "null");
+          if (data) {
+            headChanged = Boolean(prevSha && data.headRefOid && data.headRefOid !== prevSha);
+            this.pr = data;
+            this.files = (Array.isArray(data.files) ? data.files : []).map((f) => ({
+              path: f.path,
+              add: Number(f.additions) || 0,
+              del: Number(f.deletions) || 0,
+              mark: changeMark(f.changeType),
+              changeType: f.changeType || "MODIFIED",
+            }));
+          }
+        }
+        const parsedChecks = parseChecksOutput(checksRes);
+        if (parsedChecks) this.checks = parsedChecks;
+        this.metaAt = Date.now();
+        if (this.pr) this.saveCache(req, { pr: this.pr, checks: this.checks, files: this.files });
+      } catch {
+        /* keep existing data on background refresh failure */
+      } finally {
+        if (token === this.token && metaToken === this.metaToken) {
+          this.metaLoading = false;
+          cx.notify();
+        }
+      }
+
+      if (headChanged && token === this.token) {
+        this.diffLoading = true;
+        cx.notify();
+        try {
+          const diffRes = await exec(
+            "gh",
+            ["pr", "diff", String(req.number)],
+            { cwd: req.cwd, on: req.on, timeout: DIFF_TIMEOUT_MS },
+          );
+          if (token !== this.token) return;
+          if (diffRes.code === 0) {
+            const rawDiff = diffRes.stdout || "";
+            this.diffs = splitDiff(rawDiff);
+            this.parsedCache = new Map();
+            this.saveCache(req, { diffs: this.diffs, parsedCache: this.parsedCache, rawDiff });
+          }
+        } catch {
+          /* diff load errors are surfaced per-card if missing */
+        } finally {
+          if (token === this.token) {
+            this.diffLoading = false;
+            cx.notify();
+          }
         }
       }
     });
@@ -405,12 +551,11 @@ export default class PullRequestView extends View {
     this.selectedPath = path;
   }
 
-  selectFromTree(path, visibleFiles) {
+  selectFromTree(path) {
     this.selectedPath = path;
     this.expanded.add(path);
     this.activeTab = "changes";
-    const idx = visibleFiles?.findIndex((f) => f.path === path) ?? -1;
-    if (idx >= 0) this.cardsScroll.scroll_to_item(idx);
+    this.pendingScrollPath = path;
   }
 
   parsedDiff(path) {
@@ -706,7 +851,11 @@ export default class PullRequestView extends View {
         .text_color(active ? t.foreground : t.muted)
         .hover((s) => s.bg(active ? t.raised : t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
-          this.activeTab = id === "pv-tab-overview" ? "overview" : "changes";
+          const next = id === "pv-tab-overview" ? "overview" : "changes";
+          this.activeTab = next;
+          if (next === "overview" && Date.now() - this.metaAt >= OVERVIEW_STALE_MS) {
+            this.refreshMeta(cx);
+          }
           cx.notify();
         })
         .child(div().child(label))
@@ -1012,185 +1161,116 @@ export default class PullRequestView extends View {
       );
   }
 
-  renderDiffLine(t, line, lang, fontSize) {
+  renderDiffLine(t, line, lang, fontSize, fontFamily, rowH, borderCol, isLast, wide) {
     const bg = line.kind === "+" ? t.ansi2 + "2e" : line.kind === "-" ? t.ansi1 + "2e" : null;
     const signColor = line.kind === "+" ? t.ansi2 : line.kind === "-" ? t.ansi1 : t.dim;
-    const pieces = tokenize(line.text, lang);
+    if (line._pieces === undefined) {
+      const raw = tokenize(line.text, lang);
+      line._pieces = raw ? raw.map((p) => ({ tone: p.tone, text: hard(p.text) })) : null;
+      line._plain = line._pieces ? null : hard(line.text);
+    }
+    const pieces = line._pieces;
 
     return h_flex()
-      .w_full()
+      .when(wide > 0, (e) => e.w(wide))
+      .when(wide <= 0, (e) => e.w_full())
+      .h(rowH)
       .flex_none()
-      .min_h(Math.round(fontSize * 1.6))
-      .items_start()
-      .when(Boolean(bg), (e) => e.bg(bg))
+      .px(12)
       .child(
-        div()
-          .w(42)
-          .flex_none()
-          .pr(6)
-          .text_right()
-          .text_size(fontSize - 1)
-          .text_color(t.dim)
-          .child(line.oldNum != null ? String(line.oldNum) : ""),
-      )
-      .child(
-        div()
-          .w(42)
-          .flex_none()
-          .pr(6)
-          .text_right()
-          .text_size(fontSize - 1)
-          .text_color(t.dim)
-          .child(line.newNum != null ? String(line.newNum) : ""),
-      )
-      .child(
-        div()
-          .w(16)
-          .flex_none()
-          .text_center()
-          .text_size(fontSize)
-          .text_color(signColor)
-          .child(line.kind === " " ? "\u00a0" : line.kind),
-      )
-      .child(
-        pieces
-          ? h_flex()
-              .flex_1()
-              .min_w(0)
-              .flex_wrap()
+        h_flex()
+          .size_full()
+          .items_center()
+          .overflow_hidden()
+          .bg(t.background)
+          .border_l(1)
+          .border_r(1)
+          .when(isLast, (e) => e.border_b(1).rounded_b(8))
+          .border_color(borderCol)
+          .font_family(fontFamily)
+          .when(Boolean(bg), (e) => e.bg(bg))
+          .child(
+            div()
+              .w(42)
+              .flex_none()
+              .pr(6)
+              .text_right()
+              .text_size(fontSize - 1)
+              .text_color(t.dim)
+              .child(line.oldNum != null ? String(line.oldNum) : ""),
+          )
+          .child(
+            div()
+              .w(42)
+              .flex_none()
+              .pr(6)
+              .text_right()
+              .text_size(fontSize - 1)
+              .text_color(t.dim)
+              .child(line.newNum != null ? String(line.newNum) : ""),
+          )
+          .child(
+            div()
+              .w(16)
+              .flex_none()
+              .text_center()
               .text_size(fontSize)
-              .children(
-                pieces.map((p) =>
-                  div()
-                    .text_color(p.tone ? t[toneColor[p.tone]] : t.foreground)
-                    .child(hard(p.text)),
-                ),
-              )
-          : div()
-              .flex_1()
-              .min_w(0)
-              .text_size(fontSize)
-              .text_color(t.foreground)
-              .child(line.text || "\u00a0"),
+              .text_color(signColor)
+              .child(line.kind === " " ? "\u00a0" : line.kind),
+          )
+          .child(
+            pieces
+              ? h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .overflow_hidden()
+                  .whitespace_nowrap()
+                  .text_size(fontSize)
+                  .children(
+                    pieces.map((p) =>
+                      div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(p.tone ? t[toneColor[p.tone]] : t.foreground)
+                        .child(p.text),
+                    ),
+                  )
+              : div()
+                  .flex_1()
+                  .min_w(0)
+                  .overflow_hidden()
+                  .whitespace_nowrap()
+                  .text_size(fontSize)
+                  .text_color(t.foreground)
+                  .child(line._plain),
+          ),
       );
   }
 
-  fileCard(t, f) {
-    const isExpanded = this.expanded.has(f.path);
-    const isReviewed = this.reviewed.has(f.path);
-    const isSelected = this.selectedPath === f.path;
+  fileHeadRow(t, f, isExpanded, isReviewed, isSelected, wide) {
     const { dir, name } = splitDisplayPath(f.path);
     const badge = fileBadge(f.path);
     const badgeColor = t[badge.slot] || t.muted;
-    const fontFamily = settings()?.font_family ?? "JetBrains Mono";
-    const fontSize = Math.max(11, Math.min(14, Number(settings()?.font_size) || 12));
+    const borderCol = isSelected ? t.accent : t.border;
 
-    let bodyEl = null;
-    if (isExpanded) {
-      if (this.diffLoading && !this.diffs.has(f.path)) {
-        bodyEl = h_flex()
-          .p(12)
-          .gap(8)
-          .items_center()
-          .border_t(1)
-          .border_color(t.border)
-          .child(svg(CHROME("spinner")).size(13).text_color(t.muted).spin(900))
-          .child(div().text_size(11.5).text_color(t.dim).child("Loading diff…"));
-      } else {
-        const parsed = this.parsedDiff(f.path);
-        const lang = language(f.path);
-        if (parsed.binary) {
-          bodyEl = div()
-            .p(12)
-            .border_t(1)
-            .border_color(t.border)
-            .text_size(11.5)
-            .text_color(t.dim)
-            .child("Binary file not shown.");
-        } else if (parsed.empty) {
-          bodyEl = div()
-            .p(12)
-            .border_t(1)
-            .border_color(t.border)
-            .text_size(11.5)
-            .text_color(t.dim)
-            .child(parsed.renamedFrom ? `Renamed from ${parsed.renamedFrom} (no content changes).` : "No diff lines available for this file.");
-        } else {
-          const hunkEls = [];
-          for (let hi = 0; hi < parsed.hunks.length; hi++) {
-            const h = parsed.hunks[hi];
-            hunkEls.push(
-              h_flex()
-                .w_full()
-                .flex_none()
-                .px(10)
-                .py(4)
-                .gap(8)
-                .items_center()
-                .bg(t.surface)
-                .border_t(hi > 0 ? 1 : 0)
-                .border_b(1)
-                .border_color(t.border)
-                .text_size(fontSize - 1)
-                .text_color(t.muted)
-                .child(div().child(`@@ -${h.old},${h.oldCount} +${h.next},${h.nextCount} @@`))
-                .when(Boolean(h.note), (el) => el.child(div().truncate().text_color(t.dim).child(h.note))),
-            );
-            for (const line of h.lines) {
-              hunkEls.push(this.renderDiffLine(t, line, lang, fontSize));
-            }
-          }
-          if (parsed.cut) {
-            hunkEls.push(
-              div()
-                .px(12)
-                .py(6)
-                .bg(t.surface)
-                .border_t(1)
-                .border_color(t.border)
-                .text_size(11)
-                .text_color(t.dim)
-                .child("Diff truncated for performance. Open in browser to view the full file."),
-            );
-          }
-          bodyEl = v_flex()
-            .w_full()
-            .flex_none()
-            .border_t(1)
-            .border_color(t.border)
-            .bg(t.background)
-            .font_family(fontFamily)
-            .py(2)
-            .children(hunkEls);
-        }
-      }
-    }
-
-    return v_flex()
-      .id(`pv-card-${f.path}`)
-      .w_full()
+    return h_flex()
+      .when(wide > 0, (e) => e.w(wide))
+      .when(wide <= 0, (e) => e.w_full())
+      .h(36)
       .flex_none()
-      .rounded(8)
-      .border_1()
-      .border_color(isSelected ? t.accent : t.border)
-      .bg(t.surface)
-      .overflow_hidden()
+      .px(12)
       .child(
         h_flex()
-          .id(`pv-card-head-${f.path}`)
-          .w_full()
-          .flex_none()
-          .min_h(36)
+          .size_full()
           .px(12)
-          .py(6)
           .gap(8)
           .items_center()
+          .bg(t.surface)
+          .border_1()
+          .border_color(borderCol)
+          .when(isExpanded, (e) => e.rounded_t(8))
+          .when(!isExpanded, (e) => e.rounded(8))
           .cursor_pointer()
-          .hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => {
-            this.toggleCard(f.path);
-            cx.notify();
-          })
           .child(svg(CHROME(isExpanded ? "chevron-down" : "chevron-right")).size(11).flex_none().text_color(t.dim))
           .child(
             div()
@@ -1208,7 +1288,6 @@ export default class PullRequestView extends View {
               .min_w(0)
               .items_center()
               .overflow_hidden()
-              .tooltip(f.path)
               .when(Boolean(dir), (el) =>
                 el.child(div().truncate().text_size(12).text_color(t.muted).child(dir)),
               )
@@ -1232,7 +1311,6 @@ export default class PullRequestView extends View {
           )
           .child(
             h_flex()
-              .id(`pv-rev-${f.path}`)
               .flex_none()
               .ml(6)
               .px(6)
@@ -1241,12 +1319,6 @@ export default class PullRequestView extends View {
               .items_center()
               .rounded(5)
               .cursor_pointer()
-              .hover((s) => s.bg(t.raised))
-              .on_click((_e, cx) => {
-                cx.stop_propagation();
-                this.toggleReviewed(f.path);
-                cx.notify();
-              })
               .child(
                 h_flex()
                   .size(13)
@@ -1264,11 +1336,172 @@ export default class PullRequestView extends View {
                   .child("Reviewed"),
               ),
           ),
-      )
-      .when(Boolean(bodyEl), (el) => el.child(bodyEl));
+      );
   }
 
   changesView(t, visibleFiles) {
+    const fontFamily = settings()?.font_family ?? "JetBrains Mono";
+    const fontSize = Math.max(11, Math.min(14, Number(settings()?.font_size) || 12));
+    const lineH = Math.round(fontSize * 1.6);
+
+    const rows = [];
+    const sizes = [];
+    const fileIndex = new Map();
+    const push = (row, size) => {
+      rows.push(row);
+      sizes.push(size);
+    };
+
+    for (const f of visibleFiles) {
+      const isExpanded = this.expanded.has(f.path);
+      const isReviewed = this.reviewed.has(f.path);
+      const isSelected = this.selectedPath === f.path;
+      const borderCol = isSelected ? t.accent : t.border;
+      fileIndex.set(f.path, rows.length);
+      push({ kind: "head", key: `h:${f.path}`, f, isExpanded, isReviewed, isSelected }, 36);
+
+      if (isExpanded) {
+        if (this.diffLoading && !this.diffs.has(f.path)) {
+          push({ kind: "notice", key: `n:${f.path}`, borderCol, loading: true, text: "Loading diff…", isLast: true }, 38);
+        } else {
+          const parsed = this.parsedDiff(f.path);
+          if (parsed.binary) {
+            push({ kind: "notice", key: `n:${f.path}`, borderCol, text: "Binary file not shown.", isLast: true }, 38);
+          } else if (parsed.empty) {
+            const msg = parsed.renamedFrom
+              ? `Renamed from ${parsed.renamedFrom} (no content changes).`
+              : "No diff lines available for this file.";
+            push({ kind: "notice", key: `n:${f.path}`, borderCol, text: msg, isLast: true }, 38);
+          } else {
+            const lang = language(f.path);
+            let lineIdx = 0;
+            for (let hi = 0; hi < parsed.hunks.length; hi++) {
+              const h = parsed.hunks[hi];
+              push({ kind: "hunk", key: `k:${f.path}:${hi}`, borderCol, h, first: hi === 0, isLast: false }, 26);
+              for (let li = 0; li < h.lines.length; li++) {
+                push({ kind: "line", key: `l:${f.path}:${lineIdx++}`, borderCol, line: h.lines[li], lang, isLast: false }, lineH);
+              }
+            }
+            if (parsed.cut) {
+              push({
+                kind: "notice",
+                key: `c:${f.path}`,
+                borderCol,
+                text: "Diff truncated for performance. Open in browser to view the full file.",
+                isLast: true,
+              }, 32);
+            } else if (rows.length > 0) {
+              rows[rows.length - 1].isLast = true;
+            }
+          }
+        }
+      }
+      push({ kind: "gap", key: `g:${f.path}` }, 8);
+    }
+
+    if (this.pendingScrollPath && fileIndex.has(this.pendingScrollPath)) {
+      this.cardsScroll.scroll_to_item(fileIndex.get(this.pendingScrollPath), "top");
+      this.pendingScrollPath = null;
+    }
+
+    const wide = this.cardsWidth || this.cardsScroll?.viewport_size?.().width || 0;
+    const renderRow = (r) => {
+      if (r.kind === "gap") return h_flex().when(wide > 0, (e) => e.w(wide)).when(wide <= 0, (e) => e.w_full()).h(8).flex_none();
+      if (r.kind === "head") return this.fileHeadRow(t, r.f, r.isExpanded, r.isReviewed, r.isSelected, wide);
+      if (r.kind === "hunk") {
+        const h = r.h;
+        return h_flex()
+          .when(wide > 0, (e) => e.w(wide))
+          .when(wide <= 0, (e) => e.w_full())
+          .h(26)
+          .flex_none()
+          .px(12)
+          .child(
+            h_flex()
+              .size_full()
+              .px(10)
+              .gap(8)
+              .items_center()
+              .bg(t.surface)
+              .border_l(1)
+              .border_r(1)
+              .border_t(r.first ? 0 : 1)
+              .border_b(1)
+              .when(r.isLast, (e) => e.rounded_b(8))
+              .border_color(r.borderCol)
+              .font_family(fontFamily)
+              .text_size(fontSize - 1)
+              .text_color(t.muted)
+              .child(div().flex_none().child(`@@ -${h.old},${h.oldCount} +${h.next},${h.nextCount} @@`))
+              .when(Boolean(h.note), (el) => el.child(div().min_w(0).truncate().text_color(t.dim).child(h.note))),
+          );
+      }
+      if (r.kind === "notice") {
+        return h_flex()
+          .when(wide > 0, (e) => e.w(wide))
+          .when(wide <= 0, (e) => e.w_full())
+          .h(r.loading || r.text !== "Diff truncated for performance. Open in browser to view the full file." ? 38 : 32)
+          .flex_none()
+          .px(12)
+          .child(
+            h_flex()
+              .size_full()
+              .px(12)
+              .gap(8)
+              .items_center()
+              .bg(t.surface)
+              .border_l(1)
+              .border_r(1)
+              .border_b(1)
+              .rounded_b(8)
+              .border_color(r.borderCol)
+              .when(Boolean(r.loading), (e) => e.child(svg(CHROME("spinner")).size(13).text_color(t.muted).spin(900)))
+              .child(div().text_size(11.5).text_color(t.dim).child(r.text)),
+          );
+      }
+      return this.renderDiffLine(t, r.line, r.lang, fontSize, fontFamily, lineH, r.borderCol, r.isLast, wide);
+    };
+
+    const content =
+      visibleFiles.length > 0
+        ? v_virtual_list(
+            "pv-cards-scroll",
+            rows.length,
+            sizes,
+            (i) => rows[i].key,
+            (range) => {
+              const out = [];
+              for (let i = range.start; i < range.end; i++) out.push(renderRow(rows[i]));
+              return out;
+            },
+          )
+            .track_scroll(this.cardsScroll)
+            .size_full()
+            .on_item_click((key, cx) => {
+              if (key.startsWith("h:")) {
+                const path = key.slice(2);
+                const w = this.cardsWidth || this.cardsScroll?.viewport_size?.().width || 0;
+                if (w > 0 && this.lastClickX != null && this.lastClickX >= w - 108) {
+                  this.toggleReviewed(path);
+                } else {
+                  this.toggleCard(path);
+                }
+                this.lastClickX = null;
+                cx.notify();
+              }
+            })
+        : v_flex()
+            .size_full()
+            .py(32)
+            .items_center()
+            .justify_center()
+            .child(
+              div()
+                .text_size(12.5)
+                .text_color(t.dim)
+                .child(this.filterText.trim() ? "No files match your filter." : "No changed files in this pull request."),
+            );
+
     return h_flex()
       .flex_1()
       .min_h(0)
@@ -1279,34 +1512,25 @@ export default class PullRequestView extends View {
         div()
           .relative()
           .flex_1()
+          .h_full()
           .min_w(0)
           .min_h(0)
-          .child(
-            v_flex()
-              .id("pv-cards-scroll")
-              .track_scroll(this.cardsScroll)
-              .absolute()
-              .inset_0()
-              .overflow_y_scroll()
-              .p(12)
-              .gap(8)
-              .when(visibleFiles.length > 0, (el) => el.children(visibleFiles.map((f) => this.fileCard(t, f))))
-              .when(visibleFiles.length === 0, (el) =>
-                el.child(
-                  v_flex()
-                    .py(32)
-                    .items_center()
-                    .justify_center()
-                    .child(
-                      div()
-                        .text_size(12.5)
-                        .text_color(t.dim)
-                        .child(this.filterText.trim() ? "No files match your filter." : "No changed files in this pull request."),
-                    ),
-                ),
-              ),
-          )
-          .child(Scrollbar.vertical("pv-cards-scroll").viewport_from_layout().absolute().top(0).bottom(0).right(0).w(9)),
+          .on_size_change((size, cx) => {
+            const zoom = Number(settings()?.zoom) || 1;
+            const w = Math.floor(size.width / zoom);
+            if (w > 0 && w !== this.cardsWidth) {
+              this.cardsWidth = w;
+              cx.notify();
+            }
+          })
+          .on_mouse_down("left", (e) => {
+            const zoom = Number(settings()?.zoom) || 1;
+            this.lastClickX = e.local_position ? e.local_position.x / zoom : null;
+          })
+          .child(div().absolute().inset_0().pt(12).child(content))
+          .when(visibleFiles.length > 0, (el) =>
+            el.child(Scrollbar.vertical("pv-cards-scroll").viewport_from_layout().absolute().inset_0()),
+          ),
       );
   }
 
@@ -1314,9 +1538,18 @@ export default class PullRequestView extends View {
     const pr = this.pr;
     if (!pr) return div().flex_1();
     const author = pr.author?.login || pr.author?.name || "unknown";
-    const checks = summarizeChecks(pr.statusCheckRollup);
+    const checks = summarizeChecks(this.checks ?? pr.statusCheckRollup);
     const commits = Array.isArray(pr.commits) ? pr.commits : [];
     const reviews = Array.isArray(pr.reviews) ? pr.reviews : [];
+    const isOpen = String(pr.state ?? "OPEN").toUpperCase() === "OPEN";
+    const mergeState = String(pr.mergeStateStatus ?? "").toUpperCase();
+    const mergeStateInfo =
+      mergeState === "BLOCKED" ? { label: "Blocked", color: t.blocked }
+      : mergeState === "DIRTY" ? { label: "Conflicts", color: t.ansi1 }
+      : mergeState === "UNSTABLE" ? { label: "Unstable", color: t.ansi1 }
+      : mergeState === "BEHIND" ? { label: "Behind base", color: t.blocked }
+      : mergeState === "CLEAN" ? { label: "Ready", color: t.ansi2 }
+      : null;
 
     // Keep latest meaningful review per reviewer
     const latestReviews = new Map();
@@ -1329,7 +1562,7 @@ export default class PullRequestView extends View {
     }
     const reviewList = [...latestReviews.values()];
 
-    const section = (title, count, content) =>
+    const section = (title, count, content, extra = null) =>
       v_flex()
         .w_full()
         .flex_none()
@@ -1347,12 +1580,46 @@ export default class PullRequestView extends View {
             .border_b(1)
             .border_color(t.border)
             .child(div().text_size(12).font_semibold().text_color(t.foreground).child(title))
-            .when(count != null, (el) => el.child(div().text_size(11.5).text_color(t.dim).child(String(count)))),
+            .when(count != null, (el) => el.child(div().text_size(11.5).text_color(t.dim).child(String(count))))
+            .child(div().flex_1())
+            .when(Boolean(extra), (el) => el.child(extra)),
         )
         .child(content);
 
     const checkColor = (bucket) =>
       bucket === "pass" ? t.ansi2 : bucket === "fail" ? t.ansi1 : bucket === "pending" ? t.blocked : t.dim;
+
+    const checksSummary =
+      checks.total === 0
+        ? "none reported"
+        : [
+            checks.passed ? `${checks.passed} passed` : null,
+            checks.failed ? `${checks.failed} failed` : null,
+            checks.pending ? `${checks.pending} pending` : null,
+            checks.skipped ? `${checks.skipped} skipped` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ") + ` (${checks.total})`;
+
+    const checksHeaderExtra = h_flex()
+      .gap(6)
+      .items_center()
+      .when(Boolean(isOpen && mergeStateInfo), (el) =>
+        el.child(
+          div()
+            .px(6)
+            .py(1)
+            .rounded(4)
+            .bg(t.raised)
+            .text_size(10.5)
+            .font_medium()
+            .text_color(mergeStateInfo.color)
+            .child(mergeStateInfo.label),
+        ),
+      )
+      .when(this.metaLoading, (el) =>
+        el.child(svg(CHROME("spinner")).size(11).text_color(t.muted).spin(900)),
+      );
 
     return div()
       .relative()
@@ -1412,37 +1679,40 @@ export default class PullRequestView extends View {
                 .child(pr.body?.trim() || "No description provided."),
             ),
           )
-          .when(checks.total > 0, (el) =>
+          .when(checks.total > 0 || isOpen, (el) =>
             el.child(
               section(
                 "Checks",
-                `${checks.passed}/${checks.total} passed`,
-                v_flex()
-                  .p(6)
-                  .gap(2)
-                  .children(
-                    checks.items.map((c, idx) =>
-                      h_flex()
-                        .id(`pv-chk-${idx}`)
-                        .px(8)
-                        .py(5)
-                        .gap(8)
-                        .items_center()
-                        .rounded(6)
-                        .when(/^https?:\/\//i.test(c.url), (e) =>
-                          e
-                            .cursor_pointer()
-                            .hover((s) => s.bg(t.hover))
-                            .on_click((_e, cx) => cx.open_url(c.url)),
-                        )
-                        .child(div().w(7).h(7).flex_none().rounded(4).bg(checkColor(c.bucket)))
-                        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(c.name))
-                        .when(Boolean(c.workflow && c.workflow !== c.name), (e) =>
-                          e.child(div().text_size(11).text_color(t.dim).child(c.workflow)),
-                        )
-                        .child(div().text_size(11).text_color(checkColor(c.bucket)).child(c.bucket)),
-                    ),
-                  ),
+                checksSummary,
+                checks.total > 0
+                  ? v_flex()
+                      .p(6)
+                      .gap(2)
+                      .children(
+                        checks.items.map((c, idx) =>
+                          h_flex()
+                            .id(`pv-chk-${idx}`)
+                            .px(8)
+                            .py(5)
+                            .gap(8)
+                            .items_center()
+                            .rounded(6)
+                            .when(/^https?:\/\//i.test(c.url), (e) =>
+                              e
+                                .cursor_pointer()
+                                .hover((s) => s.bg(t.hover))
+                                .on_click((_e, cx) => cx.open_url(c.url)),
+                            )
+                            .child(div().w(7).h(7).flex_none().rounded(4).bg(checkColor(c.bucket)))
+                            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(c.name))
+                            .when(Boolean(c.workflow && c.workflow !== c.name), (e) =>
+                              e.child(div().text_size(11).text_color(t.dim).child(c.workflow)),
+                            )
+                            .child(div().text_size(11).text_color(checkColor(c.bucket)).child(c.bucket)),
+                        ),
+                      )
+                  : div().p(12).text_size(12).text_color(t.dim).child("No checks reported yet."),
+                checksHeaderExtra,
               ),
             ),
           )

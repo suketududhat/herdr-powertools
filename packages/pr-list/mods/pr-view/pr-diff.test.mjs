@@ -109,6 +109,22 @@ test("summarizeChecks and changeMark classify states", () => {
   assert.equal(s.passed, 1);
   assert.equal(s.failed, 1);
   assert.equal(s.pending, 1);
+  assert.deepEqual(s.items.map((i) => i.bucket), ["fail", "pending", "pass"]);
+
+  const ghChecks = summarizeChecks([
+    { name: "CodeRabbit", bucket: "skipping", link: "https://example.com/1", workflow: "" },
+    { name: "Tests", bucket: "pass", link: "https://example.com/2", workflow: "Checks" },
+    { name: "Lint", bucket: "cancel", link: "https://example.com/3", workflow: "Checks" },
+    { name: "Deploy", bucket: "pending", link: "https://example.com/4", workflow: "Release" },
+  ]);
+  assert.equal(ghChecks.total, 4);
+  assert.equal(ghChecks.passed, 1);
+  assert.equal(ghChecks.failed, 1);
+  assert.equal(ghChecks.pending, 1);
+  assert.equal(ghChecks.skipped, 1);
+  assert.deepEqual(ghChecks.items.map((i) => i.name), ["Lint", "Deploy", "Tests", "CodeRabbit"]);
+  assert.equal(ghChecks.items[0].url, "https://example.com/3");
+
   assert.equal(changeMark("ADDED"), "A");
   assert.equal(changeMark("DELETED"), "D");
   assert.equal(changeMark("RENAMED"), "R");

@@ -168,21 +168,31 @@ export function summarizeChecks(rollup) {
   let passed = 0, failed = 0, skipped = 0, pending = 0;
   const items = [];
   for (const c of list) {
-    const s = String(c.status ?? c.state ?? "").toUpperCase();
-    const conc = String(c.conclusion ?? "").toUpperCase();
-    const val = conc || s;
     let bucket = "pending";
-    if (val === "SUCCESS") { passed++; bucket = "pass"; }
-    else if (["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(val)) { failed++; bucket = "fail"; }
-    else if (["SKIPPED", "NEUTRAL", "STALE"].includes(val)) { skipped++; bucket = "skip"; }
-    else { pending++; bucket = "pending"; }
+    const ghBucket = typeof c.bucket === "string" ? c.bucket.toLowerCase() : "";
+    if (ghBucket) {
+      if (ghBucket === "pass") { passed++; bucket = "pass"; }
+      else if (ghBucket === "fail" || ghBucket === "cancel") { failed++; bucket = "fail"; }
+      else if (ghBucket === "skipping") { skipped++; bucket = "skip"; }
+      else { pending++; bucket = "pending"; }
+    } else {
+      const s = String(c.status ?? c.state ?? "").toUpperCase();
+      const conc = String(c.conclusion ?? "").toUpperCase();
+      const val = conc || s;
+      if (val === "SUCCESS") { passed++; bucket = "pass"; }
+      else if (["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(val)) { failed++; bucket = "fail"; }
+      else if (["SKIPPED", "NEUTRAL", "STALE"].includes(val)) { skipped++; bucket = "skip"; }
+      else { pending++; bucket = "pending"; }
+    }
     items.push({
-      name: c.name || c.context || c.workflowName || "Check",
-      workflow: c.workflowName || "",
+      name: c.name || c.context || c.workflow || c.workflowName || "Check",
+      workflow: c.workflow || c.workflowName || "",
       bucket,
-      url: c.detailsUrl || c.targetUrl || "",
+      url: c.link || c.detailsUrl || c.targetUrl || "",
     });
   }
+  const order = { fail: 0, pending: 1, pass: 2, skip: 3 };
+  items.sort((a, b) => (order[a.bucket] ?? 9) - (order[b.bucket] ?? 9));
   return { total: list.length, passed, failed, skipped, pending, items };
 }
 
