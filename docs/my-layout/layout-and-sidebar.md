@@ -4,10 +4,10 @@ Personal customizations across `layouts/herdr-powertools.json`, `packages/hide-n
 
 ## Layout (`layouts/herdr-powertools.json`)
 
-- **No top bar:** `sidebar-top`, horizontal tab strip, fold-sidebar button, and window min/max/close buttons are removed.
+- **No top bar or bottom status row:** `sidebar-top`, horizontal tab strip, fold-sidebar button, window min/max/close buttons, and `status-row` are removed/hidden.
 - **Unfocused pane veil:** `main.content.pane.veil` is `0` (no dimming of inactive panes).
 - **Compact usage bar:** `usage-side` is `32px` tall at the top of the left sidebar.
-- **Right icon rail:** `tabs` is a `38px` vertical rail (`window_drag: true`) running `tabs-names` with `props: { "rail": true }`.
+- **Right icon rail:** `right-rail` (`38px` column) stacks `tabs` (`tabs-names`, `props: { "rail": true }`, `window_drag: true`) above `quick-actions-status` (`34px`) at the bottom-right.
 - **Side panel stack (`panel-body`):** `files` (`file-explorer`), `changes` (`git-panel`), `search` (`project-search`), `prs` (`pr-list`), and `plan` (`copilot-plan`).
 
 ## Left Sidebar (`side-names`)
